@@ -18,6 +18,8 @@ Change log:
 	2026-12-09  Initial implementation: table-driven CAT layer, serial link with auto-reconnect,
 	            curses status screen with meters, keyboard control, command-line mode.
 	2026-12-09  Fix tuning down with Down/- (it stepped up); step logic moved to step_freq().
+	2026-12-09  CAT trace: command and reply on one line with timestamp and description,
+	            identical repeats folded; tx/rx counters removed from the header.
 """
 
 import argparse
@@ -490,6 +492,69 @@ def decode(msg: str) -> dict:
 	return fn(msg[2:]) if fn else {}
 
 
+def side_letter(side: int) -> str:
+	# Display letter of a VFO side.  In: 0/1.  Out: "A"/"B".
+	return "AB"[side]
+
+
+def _value_text(key: str, value, updates: dict) -> str | None:
+	# Readable text for one decoded value.
+	# In: state key, value, all updates of the message.  Out: text, or None to leave it out.
+	base = key[:-2] if key.endswith(("_a", "_b")) else key
+	if base == "freq":
+		return f"{fmt_mhz(value)} MHz"
+	if key.startswith("preamp_"):
+		return PREAMP_NAMES[int(key[-1])][value]
+	if key in ("power_head", "tuner_p1", "tuner_p2"):
+		return None
+	if key == "power_w":
+		return f"{value:g} W ({POWER_HEADS[updates['power_head']][0]})"
+	if key == "tuner":
+		return {0: "off", 1: "on", 3: "tuning / tune start"}.get(value, str(value))
+	if key == "tx_set":
+		return ["off", "CAT TX on", "radio TX on"][value]
+	if base in ("nr", "nb"):
+		return "off" if value == 0 else f"level {value}"
+	if base == "width":
+		return "default" if value == 0 else f"index {value}"
+	if key in ("vfo_side", "tx_side"):
+		return "AB"[value]
+	if isinstance(value, bool):
+		return "on" if value else "off"
+	return str(value)
+
+
+def describe(msg: str) -> str:
+	# Short readable meaning of a CAT answer or set command, for the trace.
+	# In: message with or without ';'.  Out: text such as "frequency MAIN: 14.074000 MHz".
+	msg = msg.rstrip(";")
+	code = msg[:2].upper()
+	name = COMMAND_NAMES.get(code, "unknown command")
+	if code == "BS" and re.fullmatch(r"[01]\d\d", msg[2:]) and int(msg[3:]) < len(BAND_SELECT):
+		return f"{name} {side_letter(int(msg[2]))}: {BAND_SELECT[int(msg[3:])][0]}"
+	try:
+		upd = decode(msg)
+	except (ValueError, IndexError, KeyError):
+		return name
+	if not upd:
+		return name
+	first, value = next(iter(upd.items()))
+	if first.startswith("meter:"):
+		return f"{first[6:]} meter: {value} = {meter_text(first[6:], value)}"
+	if code == "RI":
+		state = ["RX", "TX", "TX inhibit"][upd["txrx"]] if upd["txrx"] < 3 else "?"
+		flags = [n for n, k in (("hi-SWR", "hi_swr"), ("tuning", "tuning"), ("busy", "busy"),
+			("scan", "scan")) if upd[k]]
+		return f"{name}: {', '.join([state] + flags)}"
+	if code in ("IF", "OI"):
+		s = "a" if code == "IF" else "b"
+		return (f"{name}: {fmt_mhz(upd[f'freq_{s}'])} MHz {upd[f'mode_{s}']}, "
+			f"clar {upd[f'clar_{s}']:+d} Hz")
+	side = f" {first[-1].upper()}" if code not in ("FA", "FB") and first.endswith(("_a", "_b")) else ""
+	parts = [t for t in (_value_text(k, v, upd) for k, v in upd.items()) if t]
+	return f"{name}{side}: {', '.join(parts)}"
+
+
 # ---------------------------------------------------------------------------------------------
 # Requests: what the user asks the radio to do. Builders validate against the manual's ranges.
 # ---------------------------------------------------------------------------------------------
@@ -505,11 +570,6 @@ class Request:
 	done: threading.Event | None = None	# set when executed (for synchronous callers)
 	ok: bool | None = None			# result: True, False (refused), None (no answer)
 	replies: list = dataclasses.field(default_factory=list)	# raw mode replies
-
-
-def side_letter(side: int) -> str:
-	# Display letter of a VFO side.  In: 0/1.  Out: "A"/"B".
-	return "AB"[side]
 
 
 def req_freq(side: int, hz: int) -> Request:
@@ -575,6 +635,21 @@ def req_raw(cmd: str) -> Request:
 	return Request(cmd, label=f"raw {cmd}", raw=True)
 
 
+@dataclasses.dataclass
+class TraceEntry:
+	"""One line of the CAT trace: a command with its reply, folded with identical repeats."""
+	first: float			# wall-clock time of the first occurrence
+	sent: str | None		# command sent (None for unsolicited messages)
+	reply: str | None		# reply text, "ok" for an accepted set, None without answer
+	kind: str			# read, set, ai, refused, timeout, junk, raw or error
+	desc: str			# readable meaning
+	ident: str			# which command the line is about (see Radio._ident)
+	count: int = 1
+	last: float = 0.0		# wall-clock time of the latest occurrence
+	toggles: int = 0		# changes while alternating between the replies in values
+	values: set = dataclasses.field(default_factory=set)
+
+
 # ---------------------------------------------------------------------------------------------
 # Radio state shared between the I/O thread and the user interface
 # ---------------------------------------------------------------------------------------------
@@ -594,8 +669,7 @@ class RadioState:
 			lambda: collections.deque(maxlen=64))
 		self.link = "down"		# "down", "noreply" or "up"
 		self.link_note = ""
-		self.counts = collections.Counter()	# sent, recv, refused, junk, timeout
-		self.recv_times: collections.deque = collections.deque(maxlen=400)
+		self.counts = collections.Counter()	# refused, junk, timeout
 		self.last_recv = 0.0
 		self.tx_since: float | None = None
 		self.last_tx_len: float | None = None
@@ -661,11 +735,6 @@ class RadioState:
 		recent = list(self.history[name])	# atomic copy: the I/O thread appends concurrently
 		peak = max((v for t, v in recent if now - t <= self.PEAK_WINDOW), default=entry[1])
 		return entry[1], peak, now - entry[0] > self.STALE_AFTER
-
-	def rate(self) -> float:
-		# Answers per second over the last 2 s.  Out: rate.
-		now = time.monotonic()
-		return sum(1 for t in list(self.recv_times) if now - t <= 2.0) / 2.0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -785,14 +854,13 @@ class Radio:
 		self.state = RadioState()
 		self.use_ai, self.ptt_timeout = use_ai, ptt_timeout
 		self.polls = build_polls()
-		self.trace: collections.deque = collections.deque(maxlen=200)	# (time, dir, text, kind)
+		self.trace: collections.deque[TraceEntry] = collections.deque(maxlen=200)
 		self.messages: collections.deque = collections.deque(maxlen=20)	# (time, level, text)
 		self._queue: collections.deque[Request] = collections.deque()
 		self._qlock = threading.Lock()
 		self._stop = threading.Event()
 		self._timeouts = 0
 		self._ai_before: bool | None = None
-		self._t0 = time.monotonic()
 
 	# --- interface for the UI / CLI ---------------------------------------------------------
 
@@ -813,39 +881,92 @@ class Radio:
 
 	# --- low-level I/O ------------------------------------------------------------------------
 
-	def _trace(self, direction: str, text: str, kind: str = "ok"):
-		# Record a line of CAT traffic.  In: "→"/"←", text, kind (ok, err, junk, ai).
-		self.trace.append((time.monotonic() - self._t0, direction, text, kind))
+	FOLD_BY_COMMAND = ("SM", "RM")	# meters: one line per meter showing the latest value
+	SIDE_CODES = ("MD", "SH", "NA", "GT", "RL", "NL", "BC", "SM", "RM", "PA", "VE")
+
+	def _ident(self, sent: str | None, reply: str | None, kind: str, desc: str) -> str:
+		# Identify what a trace line is about: the command sent, or for unsolicited messages
+		# the command letters (plus the side/meter digit where the command has one).
+		# In: trace fields.  Out: identity string.
+		if kind == "error":
+			return "!" + desc
+		if kind == "set":		# consecutive sets of one command fold (e.g. tuning steps)
+			code = sent.upper()
+			return "=" + (code[:3] if code[:2] in self.SIDE_CODES else code[:2])
+		if sent:
+			return sent.upper()
+		code = (reply or "").upper()
+		return "<" + (code[:3] if code[:2] in self.SIDE_CODES else code[:2])
+
+	TOGGLE_WINDOW = 10.0		# A→B→A changes within this many seconds count as toggling
+	SET_FOLD_LINES = 5		# a set folds only into one among the last lines, within 10 s
+
+	def _log(self, sent: str | None, reply: str | None, kind: str, desc: str, confirm: bool = False):
+		# Add a trace line, folding where possible so steady polling does not fill the trace:
+		# - a repeat whose reply equals the command's latest line is counted on that line;
+		# - meters always fold into one line per meter;
+		# - a reply alternating with the previous one (A→B→A) within TOGGLE_WINDOW turns the
+		#   latest line into a "toggling" line that counts the changes;
+		# - repeated sets of one command (tuning steps) fold while they are recent;
+		# - a confirming read after a set (confirm=True) just updates the command's line;
+		# any other change starts a new line.
+		# In: command sent, reply, kind, description, confirm flag.
+		now = time.time()
+		ident = self._ident(sent, reply, kind, desc)
+		meter = ident.lstrip("<")[:2] in self.FOLD_BY_COMMAND
+		entries = list(self.trace)
+		same = [e for e in reversed(entries) if e.ident == ident][:2]
+		latest = same[0] if same else None
+		before = same[1] if len(same) > 1 else None
+		if latest is not None and latest.kind == kind:
+			fold = latest.reply == reply or meter or confirm
+			if kind == "set":
+				recent = entries[-self.SET_FOLD_LINES:]
+				fold = any(e is latest for e in recent) and now - latest.last < self.TOGGLE_WINDOW
+			elif confirm:
+				latest.toggles, latest.values = 0, set()	# a deliberate change, not toggling
+			elif not fold and now - latest.last < self.TOGGLE_WINDOW:
+				if latest.toggles:
+					fold = reply in latest.values
+				elif (before is not None and before.kind == kind and before.reply == reply
+						and now - before.last < self.TOGGLE_WINDOW):
+					latest.values = {latest.reply, reply}
+					latest.toggles = 1		# the change to latest.reply; +1 below
+					fold = True
+				if fold:
+					latest.toggles += 1
+			if fold:
+				latest.count += 1
+				latest.last, latest.sent, latest.reply, latest.desc = now, sent, reply, desc
+				return
+		self.trace.append(TraceEntry(now, sent, reply, kind, desc, ident, last=now))
 
 	def _write(self, cmd: str):
-		# Send one command and count it.
+		# Send one command.
 		self.link.write(cmd)
-		self.state.counts["sent"] += 1
-		self._trace("→", cmd)
 
 	def _handle(self, msg: str, expected: str | None) -> str:
-		# Decode one received message and update the state.
+		# Decode one received message and update the state. Unsolicited and malformed messages
+		# are traced here; answers are traced by the caller together with their command.
 		# In: message, prefix of the awaited answer.  Out: "refused", "answer", "other" or "junk".
 		now = time.monotonic()
 		self.state.last_recv = now
-		self.state.recv_times.append(now)
 		if msg == "?":
 			self.state.counts["refused"] += 1
-			self._trace("←", "?;", "err")
 			return "refused"
 		if not re.fullmatch(r"[A-Za-z]{2}[ -:<-~]*", msg):
 			self.state.counts["junk"] += 1
-			self._trace("←", msg, "junk")
+			self._log(None, msg, "junk", "unexpected data")
 			return "junk"
-		self.state.counts["recv"] += 1
 		is_answer = expected is not None and msg.upper().startswith(expected.upper())
 		try:
 			self.state.apply(decode(msg), now)
 		except (ValueError, IndexError, KeyError) as e:
 			self.state.counts["junk"] += 1
-			self._trace("←", f"{msg};  ({e})", "junk")
+			self._log(None, msg + ";", "junk", f"cannot decode: {e}")
 			return "answer" if is_answer else "junk"
-		self._trace("←", msg + ";", "ok" if is_answer else "ai")
+		if not is_answer:
+			self._log(None, msg + ";", "ai", describe(msg))
 		return "answer" if is_answer else "other"
 
 	def _wait(self, expected: str | None, timeout: float) -> tuple[str, str | None]:
@@ -864,6 +985,16 @@ class Radio:
 				if kind == "answer":
 					return "answer", msg
 
+	def _log_read(self, cmd: str, result: str, msg: str | None, confirm: bool = False):
+		# Trace a read transaction.  In: command, result of _wait(), answer, True for the
+		# confirming read after a set (updates the command's line instead of adding one).
+		if result == "answer":
+			self._log(cmd, msg + ";", "read", describe(msg), confirm)
+		elif result == "refused":
+			self._log(cmd, "?;", "refused", f"refused: {COMMAND_NAMES.get(cmd[:2].upper(), '?')}")
+		else:
+			self._log(cmd, None, "timeout", "no answer")
+
 	def _answered(self):
 		# Note that the radio answered; re-initialise the session if it had been silent.
 		self._timeouts = 0
@@ -876,7 +1007,6 @@ class Radio:
 		# Count a missing answer; after several the radio is marked as not answering.
 		self.state.counts["timeout"] += 1
 		self._timeouts += 1
-		self._trace("·", f"no answer to {cmd}", "err")
 		if self._timeouts >= self.NOREPLY_AFTER and self.state.link == "up":
 			self.state.link = "noreply"
 			self.notify("warn", "radio does not answer – is it switched on?")
@@ -886,6 +1016,7 @@ class Radio:
 		# Out: the answer without ';', or None if refused or not answered.
 		self._write(cmd)
 		result, msg = self._wait(cmd[:-1], timeout or self.READ_TIMEOUT)
+		self._log_read(cmd, result, msg)
 		if result == "timeout":
 			self._timed_out(cmd)
 			return None
@@ -906,10 +1037,12 @@ class Radio:
 		refused = False
 		if req.sync:
 			self._write(req.sync)
-			result, _ = self._wait(req.sync[:-1], self.READ_TIMEOUT)
+			result, msg = self._wait(req.sync[:-1], self.READ_TIMEOUT)
 			if result == "refused":
 				refused = True
-				result, _ = self._wait(req.sync[:-1], self.READ_TIMEOUT)
+				result, msg = self._wait(req.sync[:-1], self.READ_TIMEOUT)
+			self._log_set(req, refused, result == "timeout" and not refused)
+			self._log_read(req.sync, result, msg, confirm=True)
 			if result == "timeout" and not refused:
 				self._timed_out(req.sync)
 				req.ok = None
@@ -920,10 +1053,21 @@ class Radio:
 			result, _ = self._wait(None, self.SET_WINDOW)
 			refused = result == "refused"
 			req.ok = not refused
+			self._log_set(req, refused, False)
 		if refused:
 			self.notify("error", f"radio refused {req.cmd} – {req.label or COMMAND_NAMES.get(req.cmd[:2].upper(), '')}")
 		self._refresh(req.refresh)
 		return req.ok
+
+	def _log_set(self, req: Request, refused: bool, unanswered: bool):
+		# Trace a set command.  In: request, refused flag, True if not even the sync read answered.
+		desc = describe(req.cmd)
+		if refused:
+			self._log(req.cmd, "?;", "refused", f"refused: {desc}")
+		elif unanswered:
+			self._log(req.cmd, None, "timeout", f"{desc} – no answer")
+		else:
+			self._log(req.cmd, "ok", "set", desc)
 
 	def _execute_raw(self, req: Request) -> bool | None:
 		# Send a raw command followed by a sync read (ID, or AI for an ID command) and
@@ -938,10 +1082,14 @@ class Radio:
 					self._handle(msg, sync[:-1])
 					self._answered()
 					req.ok = "?" not in req.replies
+					reply = " ".join(r + ";" for r in req.replies) or "(none)"
+					desc = "; ".join(describe(r) for r in req.replies if r != "?") or describe(req.cmd)
+					self._log(req.cmd, reply, "refused" if not req.ok else "raw", desc)
 					return req.ok
 				self._handle(msg, req.cmd[:2])
 				req.replies.append(msg)
 		self._timed_out(req.cmd)
+		self._log(req.cmd, None, "timeout", "no answer")
 		req.ok = None
 		return None
 
@@ -1027,7 +1175,7 @@ class Radio:
 				self._lost(e)
 			except Exception as e:		# a bug must not freeze the display: report, go on
 				self.notify("error", f"internal error: {type(e).__name__}: {e}")
-				self._trace("!", f"{type(e).__name__}: {e}", "err")
+				self._log(None, None, "error", f"internal error: {type(e).__name__}: {e}")
 				time.sleep(0.2)
 		self.shutdown()
 
@@ -1279,8 +1427,7 @@ class Screen:
 		x = self.text(0, 0, [(" FTX-1 CAT ", c.A_REVERSE | c.A_BOLD), ("  ", 0)], right)
 		alive = time.monotonic() - st.last_recv < 2.0
 		dot = (g.dot_on, self.col["green"]) if alive else (g.dot_off, self.col["red"])
-		x = self.text(0, x, [(dot[0], dot[1] | c.A_BOLD), (f" {port} {self.radio.link.baud}  ", 0),
-			(f"tx {st.counts['sent']}  rx {st.counts['recv']} {st.rate():.0f}/s  ", 0)], right)
+		x = self.text(0, x, [(dot[0], dot[1] | c.A_BOLD), (f" {port} {self.radio.link.baud}  ", 0)], right)
 		for name, label in (("refused", "err"), ("junk", "junk"), ("timeout", "t/o")):
 			n = st.counts[name]
 			x = self.text(0, x, [(f"{label} {n}", self.col["red"] | c.A_BOLD if n else c.A_DIM), ("  ", 0)], right)
@@ -1455,16 +1602,36 @@ class Screen:
 				"of full scale · TX meters read only in TX", c.A_DIM, self.W - 1)
 
 	def draw_trace(self, y: int, h: int):
-		# CAT trace box: the last lines of traffic.
-		c = self.c
-		self.box(y, 0, h, self.W, "CAT trace  d hides")
-		lines = list(self.radio.trace)[-(h - 2):]
-		for i, (t, d, text, kind) in enumerate(lines):
-			attr = {"ok": 0, "ai": self.col["cyan"], "err": self.col["red"] | c.A_BOLD,
-				"junk": self.col["yellow"] | c.A_REVERSE}[kind]
-			if d == "→":
-				attr = self.col["blue"] | c.A_BOLD
-			self.text(y + 1 + i, 2, [(f"{t:9.3f} ", c.A_DIM), (f"{d} ", 0), (text, attr)], self.W - 1)
+		# CAT trace box: time, command ⇒ reply, meaning; identical repeats folded into one line
+		# with a counter and the time of the last occurrence.
+		c, col = self.c, self.col
+		self.box(y, 0, h, self.W, "CAT trace  ×n = repeats folded · d hides")
+		right = self.W - 1
+		styles = {		# kind: (attribute of the command, attribute of the reply)
+			"read": (col["blue"], 0), "set": (col["blue"] | c.A_BOLD, col["green"] | c.A_BOLD),
+			"ai": (col["cyan"], col["cyan"]), "raw": (col["magenta"] | c.A_BOLD, c.A_BOLD),
+			"refused": (col["red"] | c.A_BOLD, col["red"] | c.A_BOLD),
+			"timeout": (col["red"], col["red"]), "junk": (0, col["yellow"] | c.A_REVERSE),
+			"error": (col["red"] | c.A_BOLD, col["red"] | c.A_BOLD)}
+		for i, e in enumerate(list(self.radio.trace)[-(h - 2):]):
+			row = y + 1 + i
+			cmd_attr, reply_attr = styles.get(e.kind, (0, 0))
+			sent = e.sent or ("AI" if e.kind == "ai" else "")
+			reply = e.reply or ("no answer" if e.kind == "timeout" else "")
+			fold = f"×{e.count} last {self.clock(e.last)}" if e.count > 1 else ""
+			desc_right = right - (len(fold) + 2 if fold else 1)
+			x = self.text(row, 2, [(self.clock(e.first) + "  ", c.A_DIM), (f"{sent:<13}", cmd_attr)], right)
+			if reply:
+				x = self.text(row, x, [("⇒ ", c.A_DIM), (f"{reply:<14}", reply_attr)], right)
+			desc = f"toggling ({e.toggles} changes) – now {e.desc}" if e.toggles else e.desc
+			self.put(row, x + 1, desc, cmd_attr if e.kind in ("refused", "timeout", "error") else 0, desc_right)
+			if fold:
+				self.put(row, right - len(fold) - 1, fold, c.A_DIM, right)
+
+	@staticmethod
+	def clock(t: float) -> str:
+		# Wall-clock time with milliseconds.  In: time.time() value.  Out: "HH:MM:SS.mmm".
+		return time.strftime("%H:%M:%S", time.localtime(t)) + f".{int(t * 1000) % 1000:03d}"
 
 	def draw_status(self, y: int):
 		# Bottom line: input prompt, PTT confirmation, or the latest message with key hints.

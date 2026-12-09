@@ -78,6 +78,10 @@ Commands run in order; the exit code is 1 if the radio refused anything.
   meters quickly (S meter in RX, PO/SWR/ALC/COMP/IDD in TX). On exit, AI is set back to what it
   was. `--no-ai` polls everything instead.
 - **Errors.** When the radio answers `?;`, the status line names the refused command.
+- **CAT trace** (`d`). Each line shows the time, the command, the reply and what it means.
+  Repeats with an unchanged reply are counted on one line (`×n last …`), meters keep one line
+  each, and a value flipping back and forth becomes one "toggling" line. New lines therefore
+  mean something changed.
 - **Connection loss.** Pulling the USB cable or switching the radio off shows a notice; the
   program reconnects on its own. `q` always quits.
 - **Meters.** The CAT manual only gives raw values 0–255. SWR, S-units and supply voltage are

@@ -136,6 +136,41 @@ class BuilderTests(unittest.TestCase):
 		self.assertEqual(ftxcli.band_name(15_000_000), "GEN")
 
 
+class TraceTests(unittest.TestCase):
+	"""Trace descriptions and folding."""
+
+	def test_describe(self):
+		# Answers and set commands get readable descriptions.
+		self.assertEqual(ftxcli.describe("FA014074000;"), "frequency MAIN: 14.074000 MHz")
+		self.assertEqual(ftxcli.describe("MD02"), "mode A: USB")
+		self.assertEqual(ftxcli.describe("RM6041000"), "SWR meter: 41 = ~1.4:1")
+		self.assertEqual(ftxcli.describe("RI00010100"), "radio information: TX, tuning")
+		self.assertEqual(ftxcli.describe("BS005;"), "band select A: 20m")
+		self.assertEqual(ftxcli.describe("SV;"), "swap VFO")
+
+	def test_folding(self):
+		# Repeats fold, changes add lines, alternation becomes one toggling line, meters fold.
+		r = ftxcli.Radio("/dev/null")
+		log = r._log
+		for _ in range(5):
+			log("FA;", "FA014074000;", "read", "f")
+		self.assertEqual((len(r.trace), r.trace[-1].count), (1, 5))
+		log("FA;", "FA014075000;", "read", "f")		# a change: new line
+		self.assertEqual(len(r.trace), 2)
+		for reply in ("RI00000001;", "RI00000000;", "RI00000001;", "RI00000000;", "RI00000001;"):
+			log("RI0;", reply, "read", "ri")
+		self.assertEqual(len(r.trace), 4)			# two lines, the second one toggling
+		self.assertEqual(r.trace[-1].toggles, 4)		# 1→0→1→0→1
+		for v in range(3):
+			log("RM5;", f"RM5{v:03d}000;", "read", "po")
+		self.assertEqual((len(r.trace), r.trace[-1].reply), (5, "RM5002000;"))
+		log("FA014076000;", "ok", "set", "f")
+		log("FA;", "FA014076000;", "read", "f", confirm=True)	# confirmation: no new line
+		log("FA014077000;", "ok", "set", "f")			# tuning step: folds into the set
+		self.assertEqual(len(r.trace), 6)
+		self.assertEqual((r.trace[-1].sent, r.trace[-1].count), ("FA014077000;", 2))
+
+
 @unittest.skipIf(os.name != "posix", "the simulator needs a pty")
 class SimulatorTests(unittest.TestCase):
 	"""End-to-end command-line runs against the simulator."""
