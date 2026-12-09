@@ -32,6 +32,17 @@ class ParserTests(unittest.TestCase):
 			with self.assertRaises(ValueError, msg=bad):
 				ftxcli.parse_freq(bad)
 
+	def test_step_freq(self):
+		# Up and down snap to the step grid; on-grid values move one full step; range is clamped.
+		f = ftxcli.step_freq
+		self.assertEqual(f(7_074_000, 1000, +1), 7_075_000)
+		self.assertEqual(f(7_074_000, 1000, -1), 7_073_000)
+		self.assertEqual(f(7_074_300, 1000, +1), 7_075_000)
+		self.assertEqual(f(7_074_300, 1000, -1), 7_074_000)
+		self.assertEqual(f(14_074_010, 10, -1), 14_074_000)
+		self.assertEqual(f(30_000, 1000, -1), ftxcli.FREQ_MIN)
+		self.assertEqual(f(470_000_000, 1_000_000, +1), ftxcli.FREQ_MAX)
+
 	def test_mode(self):
 		# Manual names and aliases.
 		self.assertEqual(ftxcli.parse_mode("usb"), "USB")

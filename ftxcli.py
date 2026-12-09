@@ -17,6 +17,7 @@ Requirements: Python 3.13+, pyserial; curses (on Windows: windows-curses).
 Change log:
 	2026-12-09  Initial implementation: table-driven CAT layer, serial link with auto-reconnect,
 	            curses status screen with meters, keyboard control, command-line mode.
+	2026-12-09  Fix tuning down with Down/- (it stepped up); step logic moved to step_freq().
 """
 
 import argparse
@@ -227,6 +228,17 @@ def fmt_step(hz: int) -> str:
 	if hz >= 1000:
 		return f"{hz / 1e3:g} kHz"
 	return f"{hz} Hz"
+
+
+def step_freq(hz: int, step: int, direction: int) -> int:
+	# Move a frequency to the next point of the step grid, e.g. 7074300 +1 kHz -> 7075000,
+	# 7074300 -1 kHz -> 7074000. An on-grid frequency moves by one full step.
+	# In: frequency in Hz, step in Hz, +1 (up) or -1 (down).  Out: new frequency, clamped to range.
+	if direction > 0:
+		new = (hz // step + 1) * step
+	else:
+		new = (-(-hz // step) - 1) * step	# ceil(hz / step) - 1 steps
+	return max(FREQ_MIN, min(FREQ_MAX, new))
 
 
 def parse_freq(text: str) -> int:
@@ -1612,9 +1624,7 @@ class Screen:
 		# Step the active VFO to the next step-grid point.  In: +1 or -1.
 		st = self.radio.state
 		step = TUNE_STEPS[self.step_idx]
-		f = self.active_freq()
-		new = (f // step + 1) * step if direction > 0 else -((-f) // step - 1) * step
-		new = max(FREQ_MIN, min(FREQ_MAX, new))
+		new = step_freq(self.active_freq(), step, direction)
 		st.values["freq_b" if st.side else "freq_a"] = new	# optimistic, confirmed by the read
 		self.submit(req_freq(st.side, new))
 
