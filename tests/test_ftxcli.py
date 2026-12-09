@@ -171,6 +171,24 @@ class TraceTests(unittest.TestCase):
 		self.assertEqual((r.trace[-1].sent, r.trace[-1].count), ("FA014077000;", 2))
 
 
+class MeterTests(unittest.TestCase):
+	"""TX meter bars and peak hold after PTT release."""
+
+	def test_tx_meters_return_to_zero(self):
+		# PO reads 0 at once after TX ends, its peak marker only lingers briefly.
+		st = ftxcli.RadioState()
+		now = time.monotonic()
+		st.apply({"tx_set": 1}, now - 1.0)
+		st.apply({"meter:PO": 200}, now - 0.5)
+		st.apply({"meter:VDD": 210}, now - 0.5)
+		self.assertEqual(st.meter("PO")[:2], (200, 200))
+		st.apply({"tx_set": 0}, now)
+		self.assertEqual(st.meter("PO"), (0, 200, False))
+		self.assertEqual(st.meter("VDD")[0], 210)		# RX meters keep their reading
+		st.tx_end = now - 1.0
+		self.assertEqual(st.meter("PO"), (0, 0, False))
+
+
 class FakeLink:
 	"""Stands in for CatLink: records writes; an optional radio function returns the replies
 	to each command (list of messages without ';')."""

@@ -28,6 +28,7 @@ Change log:
 	2026-12-09  Fix: messages arriving in the same serial read after an awaited answer were
 	            dropped (e.g. a TX read-back after a '?'); they now wait in an inbox.
 	2026-12-09  Input line: band, mode and NR/NB level can be picked from presets with ←/→.
+	2026-12-09  TX meters drop to zero right after TX ends; peak marker lingers 0.4 s only.
 """
 
 import argparse
@@ -670,6 +671,8 @@ class RadioState:
 
 	PEAK_WINDOW = 2.0
 	STALE_AFTER = 2.0
+	TX_METERS = ("PO", "SWR", "ALC", "COMP", "IDD")	# only meaningful (and read) in TX
+	TX_PEAK_LINGER = 0.4	# seconds the TX peak marker stays after TX ends
 
 	def __init__(self):
 		# Create an empty state.
@@ -683,6 +686,7 @@ class RadioState:
 		self.counts = collections.Counter()	# refused, junk, timeout
 		self.last_recv = 0.0
 		self.tx_since: float | None = None
+		self.tx_end: float | None = None
 		self.last_tx_len: float | None = None
 		self.tune_since: float | None = None
 		self.tune_result = ""
@@ -728,9 +732,12 @@ class RadioState:
 		is_tx = self.transmitting
 		if is_tx and not was_tx:
 			self.tx_since = now
-		elif was_tx and not is_tx and self.tx_since is not None:
-			self.last_tx_len = now - self.tx_since
-			self.tx_since = None
+			self.tx_end = None
+		elif was_tx and not is_tx:
+			self.tx_end = now
+			if self.tx_since is not None:
+				self.last_tx_len = now - self.tx_since
+				self.tx_since = None
 		tuning = self.get("tuning") or self.get("tuner") == 3
 		if tuning and not was_tuning:
 			self.tune_since = now
@@ -744,11 +751,20 @@ class RadioState:
 
 	def meter(self, name: str) -> tuple[int | None, int | None, bool]:
 		# Current reading of a meter.  In: name.  Out: (raw, peak over 2 s, stale flag).
+		# TX meters read 0 once TX has ended (they are not polled in RX); their peak marker
+		# lingers for TX_PEAK_LINGER only, so the bars return to zero right after PTT release.
 		entry = self.meters.get(name)
 		if entry is None:
 			return None, None, True
 		now = time.monotonic()
 		recent = list(self.history[name])	# atomic copy: the I/O thread appends concurrently
+		tx_end = self.tx_end
+		if name in self.TX_METERS and tx_end is not None and not self.transmitting:
+			if now - tx_end > self.TX_PEAK_LINGER:
+				return 0, 0, False
+			peak = max((v for t, v in recent if t <= tx_end and tx_end - t <= self.PEAK_WINDOW),
+				default=0)
+			return 0, peak, False
 		peak = max((v for t, v in recent if now - t <= self.PEAK_WINDOW), default=entry[1])
 		return entry[1], peak, now - entry[0] > self.STALE_AFTER
 
@@ -1696,7 +1712,7 @@ class Screen:
 			eighths = raw * bar_w * 8 // 255
 			bar = g.full * (eighths // 8) + (g.eighths[eighths % 8] if eighths % 8 else "")
 			self.put(row, 8, bar, attr)
-			if peak is not None and not stale:
+			if peak and not stale:
 				px = 8 + min(bar_w - 1, peak * bar_w // 255)
 				if px >= 8 + len(bar):
 					self.put(row, px, g.peak, attr | c.A_BOLD)
