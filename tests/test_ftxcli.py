@@ -171,6 +171,72 @@ class TraceTests(unittest.TestCase):
 		self.assertEqual((r.trace[-1].sent, r.trace[-1].count), ("FA014077000;", 2))
 
 
+class FakeLink:
+	"""Stands in for CatLink: records writes, never receives anything."""
+	port, baud, is_open = "fake", 38400, True
+
+	def __init__(self):
+		self.sent = []
+
+	def write(self, cmd):
+		self.sent.append(cmd)
+
+	def read(self, timeout):
+		return []
+
+
+class PttSafetyTests(unittest.TestCase):
+	"""PTT is cut on high SWR and by the keyboard watchdog, only while we hold CAT PTT."""
+
+	def radio(self, keyed: bool = True) -> ftxcli.Radio:
+		# A radio on a fake link, with CAT PTT held if keyed.
+		r = ftxcli.Radio("fake")
+		r.link = FakeLink()
+		r.READ_TIMEOUT = r.SET_WINDOW = 0.01
+		if keyed:
+			r.state.ptt_deadline = time.monotonic() + 60
+			r._ptt_alive = time.monotonic()
+		return r
+
+	def test_swr_meter_cut(self):
+		# SWR above 3:1 cuts at once; below it does not.
+		r = self.radio()
+		r._check_swr({"meter:SWR": 60})			# ~1.6:1
+		self.assertEqual((r.link.sent, r.ptt_cuts), ([], 0))
+		r._check_swr({"meter:SWR": 150})		# ~3.5:1
+		self.assertEqual((r.link.sent, r.ptt_cuts), (["TX0;"], 1))
+		self.assertIsNone(r.state.ptt_deadline)
+		r._service()					# then a confirmed TX0 with read-back
+		self.assertEqual(r.link.sent[1:3], ["TX0;", "TX;"])
+
+	def test_hi_swr_flag_cut(self):
+		# The radio's hi-SWR flag cuts as well.
+		r = self.radio()
+		r._check_swr({"hi_swr": True, "txrx": 1})
+		self.assertEqual(r.ptt_cuts, 1)
+
+	def test_not_our_ptt(self):
+		# Without CAT PTT (e.g. the radio's own PTT or a tune cycle) nothing is sent.
+		r = self.radio(keyed=False)
+		r._check_swr({"meter:SWR": 200, "hi_swr": True})
+		self.assertEqual((r.link.sent, r.ptt_cuts), ([], 0))
+
+	def test_watchdog(self):
+		# Without keep-alives from the UI, PTT is released after 1.5 s.
+		r = self.radio()
+		r.ptt_watchdog = True
+		r._ptt_alive = time.monotonic() - 2.0
+		r._service()
+		self.assertEqual((r.link.sent[0], r.ptt_cuts), ("TX0;", 1))
+
+	def test_timeout(self):
+		# The PTT timeout cuts too.
+		r = self.radio()
+		r.state.ptt_deadline = time.monotonic() - 0.1
+		r._service()
+		self.assertEqual((r.link.sent[0], r.ptt_cuts), ("TX0;", 1))
+
+
 @unittest.skipIf(os.name != "posix", "the simulator needs a pty")
 class SimulatorTests(unittest.TestCase):
 	"""End-to-end command-line runs against the simulator."""

@@ -6,6 +6,8 @@ Usage:
 	tools/ftx1_sim.py [--link PATH]       creates a pty and a symlink PATH to it (default /tmp/ftx1sim)
 	ftxcli.py --port /tmp/ftx1sim
 	kill -USR1 <pid>                       simulate pulling the USB cable for 3 s
+	kill -USR2 <pid>                       toggle a bad antenna (SWR about 4:1 in TX)
+	kill -HUP <pid>                        toggle the radio's own PTT (held / released)
 
 Implements the commands ftxcli uses, following the CAT manual's formats. Out-of-range or unknown
 commands are answered with "?;". Linux/macOS only.
@@ -37,11 +39,13 @@ class Sim:
 			"NL0": 0, "NL1": 0, "BC0": 0, "BC1": 0, "LK": 0, "AI": 0,
 		}
 		self.tune_until = 0.0
+		self.bad_swr = False		# bad antenna: high SWR and hi-SWR flag while transmitting
+		self.radio_ptt = False		# the radio's own PTT is held
 		self.out: list[str] = []
 
 	def txrx(self) -> int:
 		# 1 while transmitting (CAT TX or tuning).
-		return 1 if self.v["TX"] == 1 or time.monotonic() < self.tune_until else 0
+		return 1 if self.v["TX"] == 1 or self.radio_ptt or time.monotonic() < self.tune_until else 0
 
 	def ai(self, msg: str):
 		# Queue an auto-information message if AI is on.
@@ -65,7 +69,9 @@ class Sim:
 				return f"PA{p}{v['PA' + p]}"
 			case "RA" if p == "0":
 				return f"RA0{v['RA0']}"
-			case "VS" | "ST" | "FT" | "LK" | "AI" | "TX" if p == "":
+			case "TX" if p == "":
+				return "TX2" if self.radio_ptt else f"TX{v['TX']}"
+			case "VS" | "ST" | "FT" | "LK" | "AI" if p == "":
 				return f"{code}{v[code]}"
 			case "PC" if p == "":
 				return f"PC{v['PC'][0]}{v['PC'][1]:03d}"
@@ -74,13 +80,14 @@ class Sim:
 				return f"AC{v['AC'][0]}{v['AC'][1]}{3 if tuning else v['AC'][2]}"
 			case "RI" if p == "0":
 				tuning = int(time.monotonic() < self.tune_until)
-				return f"RI00{0}{self.txrx()}0{tuning}0{random.randint(0, 1)}"
+				hi = int(self.bad_swr and self.txrx() == 1)
+				return f"RI0{hi}0{self.txrx()}0{tuning}0{random.randint(0, 1)}"
 			case "SM" if p == "0":
 				return f"SM0{0 if self.txrx() else random.randint(40, 140):03d}"
 			case "RM" if p in "345678" and len(p) == 1:
 				tx = self.txrx()
-				val = {"3": 30, "4": 60, "5": 150, "6": 40 if self.v["AC"][2] else 110, "7": 120,
-					"8": 210}[p]
+				swr = 180 if self.bad_swr else 40 if self.v["AC"][2] else 110
+				val = {"3": 30, "4": 60, "5": 150, "6": swr, "7": 120, "8": 210}[p]
 				if p != "8" and not tx:
 					val = 0
 				return f"RM{p}{max(0, min(255, val + random.randint(-8, 8) * tx)):03d}000"
@@ -178,6 +185,8 @@ def main():
 	sim = Sim()
 	unplug = {"flag": False}
 	signal.signal(signal.SIGUSR1, lambda *_: unplug.update(flag=True))
+	signal.signal(signal.SIGUSR2, lambda *_: setattr(sim, "bad_swr", not sim.bad_swr))
+	signal.signal(signal.SIGHUP, lambda *_: setattr(sim, "radio_ptt", not sim.radio_ptt))
 	master = make_pty(args.link)
 	buf = b""
 	last_drift = time.monotonic()

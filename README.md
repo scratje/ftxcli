@@ -42,7 +42,7 @@ pass `--baud` and `--stopbits`. You can set the port once with `export FTXCLI_PO
 | s | split on/off |
 | p | RF power in watts |
 | t / T | tuner on/off / start a tune cycle (transmits) |
-| x | CAT PTT – asks for confirmation; `x` or space releases |
+| x | PTT mode: hold **space** to transmit, release to stop; **ESC** leaves PTT mode |
 | g / r / R | AGC / preamp-IPO / attenuator |
 | n / N / w | noise reduction level / noise blanker level / narrow |
 | c | send a raw CAT command, e.g. `RM6;` |
@@ -50,8 +50,16 @@ pass `--baud` and `--stopbits`. You can set the port once with `export FTXCLI_PO
 | h or ? | help |
 | q or Ctrl-C | quit |
 
-ESC does nothing on purpose: arrow keys send escape sequences that could otherwise be mistaken
-for it. In the input line, empty Enter or Ctrl-C cancels.
+Outside PTT mode ESC does nothing on purpose: arrow keys send escape sequences that could
+otherwise be mistaken for it. In the input line, empty Enter or Ctrl-C cancels.
+
+**PTT mode.** Terminals do not report key releases, so a held space bar is recognised by its
+auto-repeat: PTT drops about 0.2 s after the repeats stop. Before the first repeat arrives the
+program waits `--ptt-hold` seconds (default 0.75), so a short tap transmits for about that long.
+If PTT drops while you still hold space, set `--ptt-hold` a little above your keyboard's
+repeat delay.
+
+While the PTT on the radio itself is pressed, all keys are locked except `q` / Ctrl-C.
 
 ## Command-line mode
 
@@ -69,9 +77,11 @@ Commands run in order; the exit code is 1 if the radio refused anything.
 
 ## Behaviour worth knowing
 
-- **Safety.** Nothing transmits without an explicit key press. CAT PTT needs a confirmation and
-  is released after `--ptt-timeout` seconds (default 60), when you quit, and on any error path
-  that still has a connection. DTR and RTS are held low when the port opens, so a radio set to
+- **Safety.** Nothing transmits without an explicit key press. CAT PTT is cut immediately when
+  the SWR reading goes above 3:1 or the radio reports high SWR (space must then be released
+  before it keys again). It is also released after `--ptt-timeout` seconds (default 60), when
+  the screen stops responding for 1.5 s, when you leave PTT mode and when you quit. The SWR
+  limit uses the uncalibrated SWR table (see Meters). DTR and RTS are held low when the port opens, so a radio set to
   RTS/DTR PTT (menu RPTT SELECT) is not keyed by opening the port.
 - **Port load.** The full-screen mode switches the radio's auto-information (AI) on, so changes
   made on the radio arrive without polling. Settings are still polled slowly as a safety net,
@@ -98,6 +108,8 @@ without a radio:
 tools/ftx1_sim.py --link /tmp/ftx1sim &
 ./ftxcli.py --port /tmp/ftx1sim
 kill -USR1 %1          # simulate pulling the USB cable for 3 s
+kill -USR2 %1          # toggle a bad antenna (high SWR in TX)
+kill -HUP %1           # toggle the radio's own PTT
 ```
 
 Tests: `python3 -m unittest discover -s tests`

@@ -20,6 +20,8 @@ Change log:
 	2026-12-09  Fix tuning down with Down/- (it stepped up); step logic moved to step_freq().
 	2026-12-09  CAT trace: command and reply on one line with timestamp and description,
 	            identical repeats folded; tx/rx counters removed from the header.
+	2026-12-09  PTT mode: x enters, hold SPACE to transmit, ESC leaves; PTT cut above SWR 3:1,
+	            keyboard watchdog; keyboard locked (except quit) while the radio's PTT is held.
 """
 
 import argparse
@@ -692,6 +694,11 @@ class RadioState:
 		return self.get("txrx") == 1 or self.get("tx_set") in (1, 2)
 
 	@property
+	def radio_ptt(self) -> bool:
+		# True while the radio itself transmits from its PTT (TX answer 2, p.25).
+		return self.get("tx_set") == 2
+
+	@property
 	def side(self) -> int:
 		# Operating side selected with VS (0 = MAIN/A, 1 = SUB/B).
 		return self.get("vfo_side") or 0
@@ -827,7 +834,7 @@ def build_polls() -> list[Poll]:
 		Poll("SM0;", 0.2, "rx"),
 		Poll("RM5;", 0.12, "tx"), Poll("RM6;", 0.12, "tx"), Poll("RM4;", 0.2, "tx"),
 		Poll("RM3;", 0.4, "tx"), Poll("RM7;", 0.4, "tx"), Poll("RM8;", 2.0),
-		Poll("TX;", 1.0), Poll("AC;", 1.0),
+		Poll("TX;", 0.3), Poll("AC;", 1.0),		# TX: detects the radio's own PTT quickly
 		Poll("FA;", 0.5, slow=True), Poll("FB;", 1.0, slow=True), Poll("VS;", 1.0, slow=True),
 		Poll("MD0;", 1.0, slow=True), Poll("MD1;", 2.0, slow=True), Poll("ST;", 1.0, slow=True),
 		Poll("FT;", 1.0, slow=True), Poll("PC;", 2.0, slow=True), Poll("IF;", 2.0, slow=True),
@@ -853,6 +860,10 @@ class Radio:
 		self.link = CatLink(port, baud, stopbits)
 		self.state = RadioState()
 		self.use_ai, self.ptt_timeout = use_ai, ptt_timeout
+		self.ptt_cuts = 0		# counts PTT releases forced by SWR, timeout or watchdog
+		self.ptt_watchdog = False	# UI mode: release PTT when keep-alives stop
+		self._ptt_alive = 0.0
+		self._cut_pending = False
 		self.polls = build_polls()
 		self.trace: collections.deque[TraceEntry] = collections.deque(maxlen=200)
 		self.messages: collections.deque = collections.deque(maxlen=20)	# (time, level, text)
@@ -875,6 +886,10 @@ class Radio:
 		# Post a status message.  In: level "info", "warn" or "error", text.
 		self.messages.append((time.monotonic(), level, text))
 
+	def ptt_keepalive(self):
+		# Called by the UI while it holds PTT; without it the watchdog releases PTT.
+		self._ptt_alive = time.monotonic()
+
 	def stop(self):
 		# Ask the I/O loop to finish (it unkeys PTT and restores auto-information first).
 		self._stop.set()
@@ -890,9 +905,8 @@ class Radio:
 		# In: trace fields.  Out: identity string.
 		if kind == "error":
 			return "!" + desc
-		if kind == "set":		# consecutive sets of one command fold (e.g. tuning steps)
-			code = sent.upper()
-			return "=" + (code[:3] if code[:2] in self.SIDE_CODES else code[:2])
+		if kind == "set" and sent.upper()[:2] in ("FA", "FB"):	# tuning steps fold together
+			return "=" + sent.upper()[:2]
 		if sent:
 			return sent.upper()
 		code = (reply or "").upper()
@@ -920,7 +934,7 @@ class Radio:
 		before = same[1] if len(same) > 1 else None
 		if latest is not None and latest.kind == kind:
 			fold = latest.reply == reply or meter or confirm
-			if kind == "set":
+			if ident.startswith("="):
 				recent = entries[-self.SET_FOLD_LINES:]
 				fold = any(e is latest for e in recent) and now - latest.last < self.TOGGLE_WINDOW
 			elif confirm:
@@ -960,14 +974,40 @@ class Radio:
 			return "junk"
 		is_answer = expected is not None and msg.upper().startswith(expected.upper())
 		try:
-			self.state.apply(decode(msg), now)
+			updates = decode(msg)
+			self.state.apply(updates, now)
 		except (ValueError, IndexError, KeyError) as e:
 			self.state.counts["junk"] += 1
 			self._log(None, msg + ";", "junk", f"cannot decode: {e}")
 			return "answer" if is_answer else "junk"
 		if not is_answer:
 			self._log(None, msg + ";", "ai", describe(msg))
+		self._check_swr(updates)
 		return "answer" if is_answer else "other"
+
+	def _check_swr(self, updates: dict):
+		# Cut CAT PTT at once when SWR exceeds SWR_ALARM or the radio reports hi-SWR.
+		# In: decoded updates of one message.
+		if self.state.ptt_deadline is None:
+			return
+		raw = updates.get("meter:SWR")
+		if raw is not None and interpolate(SWR_TABLE, raw) > SWR_ALARM:
+			self._cut_ptt(f"SWR {meter_text('SWR', raw)} above {SWR_ALARM:g}:1")
+		elif updates.get("hi_swr"):
+			self._cut_ptt("radio reports high SWR")
+
+	def _cut_ptt(self, reason: str):
+		# Release CAT PTT immediately: send TX0 now (without waiting, possibly in the middle of
+		# a transaction) and a confirmed TX0 on the next loop step; drop queued TX1 requests.
+		# In: reason for the status line.
+		self.link.write("TX0;")
+		self.state.ptt_deadline = None
+		self._cut_pending = True
+		self.ptt_cuts += 1
+		with self._qlock:
+			self._queue = collections.deque(r for r in self._queue if not r.cmd.startswith("TX1"))
+		self.notify("error", f"PTT CUT: {reason}")
+		self._log("TX0;", None, "error", f"PTT cut: {reason}")
 
 	def _wait(self, expected: str | None, timeout: float) -> tuple[str, str | None]:
 		# Read until the expected answer, a '?' or the timeout; other messages are decoded too.
@@ -1183,10 +1223,15 @@ class Radio:
 		# One step of the loop: PTT timeout, then one request, else one due poll, else listen.
 		st = self.state
 		now = time.monotonic()
-		if st.ptt_deadline is not None and now >= st.ptt_deadline:
-			st.ptt_deadline = None
+		if self._cut_pending:
+			self._cut_pending = False
 			self.execute(req_ptt(False))
-			self.notify("warn", f"PTT released after the {self.ptt_timeout:.0f} s timeout")
+			return
+		if st.ptt_deadline is not None and now >= st.ptt_deadline:
+			self._cut_ptt(f"{self.ptt_timeout:.0f} s PTT timeout")
+			return
+		if st.ptt_deadline is not None and self.ptt_watchdog and now - self._ptt_alive > 1.5:
+			self._cut_ptt("keyboard stopped responding")
 			return
 		req = None
 		with self._qlock:
@@ -1195,6 +1240,7 @@ class Radio:
 		if req is not None:
 			if req.cmd.startswith("TX1"):
 				st.ptt_deadline = now + self.ptt_timeout
+				self._ptt_alive = now
 			elif req.cmd.startswith("TX0"):
 				st.ptt_deadline = None
 			self.execute(req)
@@ -1259,7 +1305,7 @@ HELP_LINES = [
 	("s", "split on / off"),
 	("p", "RF power in W"),
 	("t / T", "antenna tuner on-off / start a tune cycle (transmits)"),
-	("x", "PTT (asks to confirm; x or space releases)"),
+	("x", "PTT mode: hold SPACE to transmit, ESC leaves"),
 	("g / r / R", "AGC / preamp-IPO / attenuator"),
 	("n / N / w", "noise reduction level / noise blanker level / narrow"),
 	("c", "send a raw CAT command, e.g. FA; or VE0;"),
@@ -1295,8 +1341,11 @@ class Screen:
 	TOP_H = 8			# height of the state/settings row
 	STATE_W = 24
 
-	def __init__(self, scr, radio: Radio):
-		# Set up colours and the input state.  In: curses window, radio controller.
+	PTT_REPEAT_GAP = 0.2		# SPACE counts as released when auto-repeat pauses this long
+
+	def __init__(self, scr, radio: Radio, ptt_first_gap: float = 0.75):
+		# Set up colours and the input state.  In: curses window, radio controller, seconds
+		# to wait for the first auto-repeat of SPACE before treating it as released.
 		import curses
 		self.c = curses
 		self.scr, self.radio = scr, radio
@@ -1307,7 +1356,14 @@ class Screen:
 		self.show_help = False
 		self.step_idx = TUNE_STEPS.index(1000)
 		self.input: dict | None = None	# {"prompt", "text", "submit"}
-		self.confirm_ptt = False
+		self.ptt_mode = False		# x entered PTT mode; SPACE keys, ESC leaves
+		self.ptt_keyed = False		# we asked the radio to transmit
+		self.ptt_blocked = False	# PTT was cut: wait for SPACE to be released
+		self.space_down = False		# SPACE held (auto-repeat still arriving)
+		self.space_first = self.space_last = 0.0
+		self.space_repeats = 0
+		self.ptt_first_gap = ptt_first_gap
+		self.seen_cuts = radio.ptt_cuts
 		self.ignore_until = 0.0		# ignore keys briefly after ESC (split escape sequences)
 		self.quit = False
 		self.W = self.MAX_W
@@ -1461,7 +1517,9 @@ class Screen:
 		else:
 			self.put(row, x + 2, "no TX yet", c.A_DIM)
 		row += 1
-		if st.ptt_deadline is not None:
+		if st.radio_ptt:
+			self.put(row, x + 2, "RADIO PTT", self.col["magenta"] | c.A_BOLD | c.A_REVERSE)
+		elif st.ptt_deadline is not None:
 			self.text(row, x + 2, [("CAT PTT ", self.col["red"] | c.A_BOLD),
 				(f"{max(0.0, st.ptt_deadline - now):4.0f} s left", self.col["red"])])
 		else:
@@ -1642,16 +1700,25 @@ class Screen:
 				(self.input["text"], c.A_BOLD), ("_", c.A_BLINK),
 				("   Enter applies, empty Enter or Ctrl-C cancels", c.A_DIM)])
 			return
-		if self.confirm_ptt:
-			self.put(y, 0, f" TRANSMIT? press y to key CAT PTT ({self.radio.ptt_timeout:.0f} s "
-				"timeout), any other key cancels ", self.col["red"] | c.A_REVERSE | c.A_BOLD)
-			return
+		banner = None
+		if self.radio.state.radio_ptt:
+			banner = (" RADIO PTT – keyboard locked, q quits ", self.col["magenta"])
+		elif self.ptt_mode and self.ptt_blocked:
+			banner = (" PTT CUT – release SPACE · ESC leaves PTT mode ", self.col["red"] | c.A_BLINK)
+		elif self.ptt_mode and self.ptt_keyed:
+			banner = (" TRANSMITTING – release SPACE to stop ", self.col["red"])
+		elif self.ptt_mode:
+			banner = (" PTT MODE – hold SPACE to transmit · ESC leaves · q quits ", self.col["yellow"])
+		x = 1
+		if banner:
+			self.put(y, 0, banner[0], banner[1] | c.A_REVERSE | c.A_BOLD)
+			x = len(banner[0]) + 1
 		msg = self.latest_message()
 		if msg:
 			level, text = msg
 			attr = {"info": self.col["green"], "warn": self.col["yellow"] | c.A_BOLD,
 				"error": self.col["red"] | c.A_BOLD}[level]
-			self.put(y, 1, text, attr, self.W - len(hint) - 2)
+			self.put(y, x, text, attr, self.W - len(hint) - 2)
 		self.put(y, self.W - len(hint) - 1, hint, c.A_DIM)
 
 	def latest_message(self) -> tuple[str, str] | None:
@@ -1678,7 +1745,7 @@ class Screen:
 		self.box(y0, x0, bh, bw, "keys", self.col["cyan"] | c.A_BOLD)
 		for i, (keys, text) in enumerate(HELP_LINES[: bh - 4]):
 			self.text(y0 + 1 + i, x0 + 2, [(f"{keys:<11}", self.col["cyan"] | c.A_BOLD), (text, 0)], x0 + bw - 1)
-		self.put(y0 + bh - 2, x0 + 2, "PTT and tune only on an explicit key press. Any key closes.", c.A_DIM, x0 + bw - 1)
+		self.put(y0 + bh - 2, x0 + 2, "Radio PTT held: keys locked except q. Any key closes.", c.A_DIM, x0 + bw - 1)
 
 	# --- input handling -----------------------------------------------------------------------
 
@@ -1694,8 +1761,11 @@ class Screen:
 		# Dispatch one key press.  In: curses key code.
 		c = self.c
 		now = time.monotonic()
-		if key == 27:			# ESC: ignore it and what follows (split escape sequences)
-			self.ignore_until = now + 0.08
+		quit_keys = (ord("q"), ord("Q"), 3)
+		if key == 27:			# ESC: leaves PTT mode, else ignored; what follows is
+			self.ignore_until = now + 0.08	# ignored briefly (split escape sequences)
+			if self.ptt_mode:
+				self.leave_ptt_mode()
 			return
 		if now < self.ignore_until:
 			return
@@ -1703,26 +1773,26 @@ class Screen:
 			c.update_lines_cols()
 			self.scr.clear()		# repaint everything on the next refresh
 			return
+		if self.radio.state.radio_ptt:	# the radio's PTT is held: only quitting works
+			if key in quit_keys:
+				self.quit = True
+			return
+		if self.ptt_mode:
+			if key == ord(" "):
+				self.space_pressed(now)
+			elif key in quit_keys:
+				self.quit = True
+			return
 		if self.show_help:
 			self.show_help = False
 			return
 		if self.input is not None:
 			self.edit_input(key)
 			return
-		if self.confirm_ptt:
-			self.confirm_ptt = False
-			if key in (ord("y"), ord("Y")):
-				self.ptt(True)
-			else:
-				self.say("info", "PTT cancelled")
-			return
-		if key in (ord("q"), ord("Q"), 3):
+		if key in quit_keys:
 			self.quit = True
 			return
 		st = self.radio.state
-		if st.ptt_deadline is not None and key in (ord("x"), ord(" ")):
-			self.ptt(False)
-			return
 		action = self.KEYMAP.get(key) or self.KEYMAP.get(chr(key) if 0 <= key < 256 else "")
 		if action:
 			if st.link != "up" and action not in ("help", "trace", "step_down", "step_up"):
@@ -1763,7 +1833,7 @@ class Screen:
 		"KEY_LEFT": "step_down", "[": "step_down", "KEY_RIGHT": "step_up", "]": "step_up",
 		"KEY_PPAGE": "band_up", "KEY_NPAGE": "band_down",
 		"f": "freq", "b": "band", "m": "mode", "\t": "vfo", "v": "swap", "a": "a_to_b",
-		"A": "b_to_a", "s": "split", "p": "power", "t": "tuner", "T": "tune", "x": "ptt_ask",
+		"A": "b_to_a", "s": "split", "p": "power", "t": "tuner", "T": "tune", "x": "ptt_mode",
 		"g": "agc", "r": "preamp", "R": "att", "n": "nr", "N": "nb", "w": "narrow",
 		"c": "raw", "d": "trace", "h": "help", "?": "help",
 	}
@@ -1875,14 +1945,56 @@ class Screen:
 		self.submit(req_tuner(p1, p2, 3))
 		self.say("warn", "tune cycle started – transmitting")
 
-	def do_ptt_ask(self):
-		# Ask for confirmation before keying PTT.
-		self.confirm_ptt = True
+	def do_ptt_mode(self):
+		# Enter PTT mode: SPACE now keys the transmitter while held.
+		self.ptt_mode = True
+		self.seen_cuts = self.radio.ptt_cuts
 
-	def ptt(self, on: bool):
-		# Key or release CAT PTT.  In: True to key.
-		self.submit(req_ptt(on))
-		self.say("warn" if on else "info", "PTT ON – x or space releases" if on else "PTT released")
+	def leave_ptt_mode(self):
+		# Leave PTT mode, releasing PTT if keyed.
+		self.ptt_release()
+		self.ptt_mode = self.space_down = self.ptt_blocked = False
+		self.say("info", "PTT mode off")
+
+	def space_pressed(self, now: float):
+		# SPACE in PTT mode: the first one keys PTT, later ones are auto-repeats of the held key.
+		if self.space_down:
+			self.space_repeats += 1
+			self.space_last = now
+			return
+		self.space_down, self.space_first, self.space_last, self.space_repeats = True, now, now, 0
+		if self.ptt_blocked:
+			return
+		if self.radio.state.link != "up":
+			self.say("warn", "not connected to the radio")
+			return
+		self.radio.ptt_keepalive()
+		self.submit(req_ptt(True))
+		self.ptt_keyed = True
+
+	def ptt_release(self):
+		# Release PTT if we keyed it.
+		if self.ptt_keyed:
+			self.submit(req_ptt(False))
+			self.ptt_keyed = False
+
+	def check_ptt(self, now: float):
+		# Called every loop: notice a released SPACE (auto-repeat stopped), PTT cuts by the
+		# I/O thread (SWR, timeout, watchdog), and keep the watchdog fed while keyed.
+		# Terminals report no key releases: SPACE counts as released when the next auto-repeat
+		# does not arrive within ptt_first_gap (before the first repeat) or PTT_REPEAT_GAP.
+		if self.radio.ptt_cuts != self.seen_cuts:
+			self.seen_cuts = self.radio.ptt_cuts
+			if self.ptt_keyed:
+				self.ptt_keyed = False
+				self.ptt_blocked = self.space_down
+		if self.space_down:
+			gap = self.ptt_first_gap if self.space_repeats == 0 else self.PTT_REPEAT_GAP
+			if now - self.space_last > gap:
+				self.space_down = self.ptt_blocked = False
+				self.ptt_release()
+		if self.ptt_keyed:
+			self.radio.ptt_keepalive()
 
 	def do_agc(self):
 		# Cycle AGC: AUTO → FAST → MID → SLOW → AUTO.
@@ -1965,28 +2077,40 @@ class Screen:
 
 	def loop(self):
 		# Main UI loop: redraw ~10 times per second and handle keys until q.
+		# In PTT mode keys are read every 20 ms so a released SPACE is noticed quickly.
 		self.resolve_keymap()
+		last_draw = 0.0
 		while not self.quit:
-			self.draw()
-			key = self.scr.getch()		# waits up to 100 ms
+			now = time.monotonic()
+			self.check_ptt(now)
+			if now - last_draw >= 0.1:
+				self.draw()
+				last_draw = now
+			self.scr.timeout(20 if self.ptt_mode else 100)
+			key = self.scr.getch()
+			handled = False
 			while key != -1 and not self.quit:	# then drain everything typed meanwhile
 				self.handle_key(key)
+				handled = True
 				self.scr.timeout(0)
 				key = self.scr.getch()
-			self.scr.timeout(100)
+			if handled:
+				last_draw = 0.0			# show the effect of keys at once
 
 
-def run_ui(radio: Radio) -> int:
-	# Start the I/O thread and the curses screen; returns the exit code.
+def run_ui(radio: Radio, ptt_first_gap: float = 0.75) -> int:
+	# Start the I/O thread and the curses screen.  In: radio, SPACE release delay before the
+	# first auto-repeat.  Out: exit code.
 	import curses
 	ensure_ai_poll(radio)
+	radio.ptt_watchdog = True
 	io = threading.Thread(target=radio.run, name="cat-io", daemon=True)
 	io.start()
 	os.environ.setdefault("ESCDELAY", "25")
 	for var in ("LINES", "COLUMNS"):	# exported sizes would stop curses from following resizes
 		os.environ.pop(var, None)
 	try:
-		curses.wrapper(lambda scr: Screen(scr, radio).loop())
+		curses.wrapper(lambda scr: Screen(scr, radio, ptt_first_gap).loop())
 	except KeyboardInterrupt:
 		pass
 	finally:
@@ -2229,6 +2353,9 @@ def main(argv: list[str] | None = None) -> int:
 		help="do not switch on auto-information; poll everything instead")
 	ap.add_argument("--ptt-timeout", type=float, default=60.0, metavar="S",
 		help="release CAT PTT after this many seconds (default 60)")
+	ap.add_argument("--ptt-hold", type=float, default=0.75, metavar="S",
+		help="PTT mode: SPACE counts as released if its first auto-repeat does not arrive "
+			"within S seconds; set it a little above your keyboard repeat delay (default 0.75)")
 	ap.add_argument("--list", action="store_true", help="list serial ports and exit")
 	ap.add_argument("--version", action="version", version=f"ftxcli {VERSION}")
 	ap.add_argument("commands", nargs=argparse.REMAINDER, help="commands, see below")
@@ -2241,12 +2368,14 @@ def main(argv: list[str] | None = None) -> int:
 		return 2
 	if not 5 <= args.ptt_timeout <= 600:
 		ap.error("--ptt-timeout must be 5–600 s")
+	if not 0.2 <= args.ptt_hold <= 2.0:
+		ap.error("--ptt-hold must be 0.2–2 s")
 	radio = Radio(args.port, args.baud, args.stopbits, use_ai=not args.no_ai and not args.commands,
 		ptt_timeout=args.ptt_timeout)
 	if args.commands:
 		return run_cli(radio, args.commands)
 	locale.setlocale(locale.LC_ALL, "")
-	return run_ui(radio)
+	return run_ui(radio, args.ptt_hold)
 
 
 if __name__ == "__main__":
