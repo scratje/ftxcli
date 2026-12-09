@@ -172,42 +172,77 @@ class TraceTests(unittest.TestCase):
 
 
 class FakeLink:
-	"""Stands in for CatLink: records writes, never receives anything."""
+	"""Stands in for CatLink: records writes; an optional radio function returns the replies
+	to each command (list of messages without ';')."""
 	port, baud, is_open = "fake", 38400, True
 
-	def __init__(self):
-		self.sent = []
+	def __init__(self, radio=None):
+		self.sent, self.inbox, self.radio = [], [], radio
 
 	def write(self, cmd):
 		self.sent.append(cmd)
+		if self.radio:
+			self.inbox += self.radio(cmd)
 
 	def read(self, timeout):
+		out, self.inbox = self.inbox, []
+		return out
+
+
+class FakeTx:
+	"""Minimal radio for PTT tests: TX state, SWR in TX, optional stray '?' after TX1."""
+
+	def __init__(self, swr_raw=150, stray_refusal=False, ignore_tx0=0):
+		self.tx, self.swr_raw = 0, swr_raw
+		self.stray_refusal = stray_refusal	# answer '?' before the TX read-back (misattributed)
+		self.ignore_tx0 = ignore_tx0		# number of TX0 commands that have no effect
+
+	def __call__(self, cmd):
+		# Replies to one command.
+		if cmd == "TX1;":
+			self.tx = 1
+			return ["?"] if self.stray_refusal else []
+		if cmd == "TX0;":
+			if self.ignore_tx0:
+				self.ignore_tx0 -= 1
+			else:
+				self.tx = 0
+			return []
+		if cmd == "TX;":
+			return [f"TX{self.tx}"]
+		if cmd == "RM6;":
+			return [f"RM6{self.swr_raw if self.tx else 0:03d}000"]
 		return []
 
 
 class PttSafetyTests(unittest.TestCase):
-	"""PTT is cut on high SWR and by the keyboard watchdog, only while we hold CAT PTT."""
+	"""PTT is cut on high SWR, by the timeout and by the keyboard watchdog, every time."""
 
-	def radio(self, keyed: bool = True) -> ftxcli.Radio:
-		# A radio on a fake link, with CAT PTT held if keyed.
+	def radio(self, fake=None, keyed: bool = True) -> ftxcli.Radio:
+		# A radio on a fake link, with CAT PTT held by our bookkeeping if keyed.
 		r = ftxcli.Radio("fake")
-		r.link = FakeLink()
-		r.READ_TIMEOUT = r.SET_WINDOW = 0.01
+		r.link = FakeLink(fake)
+		r.READ_TIMEOUT = r.SET_WINDOW = 0.02
 		if keyed:
 			r.state.ptt_deadline = time.monotonic() + 60
 			r._ptt_alive = time.monotonic()
 		return r
 
+	def key(self, r: ftxcli.Radio):
+		# Key CAT PTT through the request queue, as the UI does.
+		r.submit(ftxcli.req_ptt(True))
+		r._service()
+
 	def test_swr_meter_cut(self):
-		# SWR above 3:1 cuts at once; below it does not.
+		# SWR above 3:1 cuts at once; below it does not; the confirmed TX0 goes out next.
 		r = self.radio()
 		r._check_swr({"meter:SWR": 60})			# ~1.6:1
-		self.assertEqual((r.link.sent, r.ptt_cuts), ([], 0))
+		self.assertEqual(r.ptt_cuts, 0)
 		r._check_swr({"meter:SWR": 150})		# ~3.5:1
-		self.assertEqual((r.link.sent, r.ptt_cuts), (["TX0;"], 1))
+		self.assertEqual(r.ptt_cuts, 1)
 		self.assertIsNone(r.state.ptt_deadline)
-		r._service()					# then a confirmed TX0 with read-back
-		self.assertEqual(r.link.sent[1:3], ["TX0;", "TX;"])
+		r._service()
+		self.assertEqual(r.link.sent[:2], ["TX0;", "TX;"])
 
 	def test_hi_swr_flag_cut(self):
 		# The radio's hi-SWR flag cuts as well.
@@ -216,10 +251,53 @@ class PttSafetyTests(unittest.TestCase):
 		self.assertEqual(r.ptt_cuts, 1)
 
 	def test_not_our_ptt(self):
-		# Without CAT PTT (e.g. the radio's own PTT or a tune cycle) nothing is sent.
+		# Without CAT PTT (e.g. the radio's own PTT or a tune cycle) nothing is cut.
 		r = self.radio(keyed=False)
 		r._check_swr({"meter:SWR": 200, "hi_swr": True})
 		self.assertEqual((r.link.sent, r.ptt_cuts), ([], 0))
+
+	def test_cut_on_every_press(self):
+		# Regression: the cut must work on every press, not only the first.
+		fake = FakeTx()
+		r = self.radio(fake, keyed=False)
+		for n in range(1, 4):
+			self.key(r)
+			self.assertEqual(fake.tx, 1)
+			r.read("RM6;")				# high SWR reading
+			self.assertEqual(r.ptt_cuts, n)
+			r._service()				# confirmed TX0
+			self.assertEqual(fake.tx, 0, f"press {n}")
+
+	def test_misattributed_refusal(self):
+		# Regression: a stray '?' taken as refusal of TX1 must not switch the protection off
+		# while the radio reports CAT TX on.
+		fake = FakeTx(stray_refusal=True)
+		r = self.radio(fake, keyed=False)
+		self.key(r)
+		self.assertEqual((fake.tx, r.state.get("tx_set")), (1, 1))
+		r.read("RM6;")
+		self.assertEqual(r.ptt_cuts, 1)
+		r._service()
+		self.assertEqual(fake.tx, 0)
+
+	def test_tx0_repeated_until_off(self):
+		# If the radio still reports CAT TX after the cut's TX0, TX0 is sent again.
+		fake = FakeTx(ignore_tx0=1)
+		r = self.radio(fake, keyed=False)
+		self.key(r)
+		r.read("RM6;")
+		r._service()
+		self.assertEqual(fake.tx, 1)			# first TX0 ignored by the radio
+		r._service()
+		self.assertEqual(fake.tx, 0)
+		self.assertEqual(r.link.sent.count("TX0;"), 2)
+
+	def test_no_message_loss(self):
+		# Messages arriving in the same serial read as an awaited answer are all handled.
+		r = self.radio(lambda cmd: ["FA014074000", "MD02", "ST1"] if cmd == "FA;" else [], keyed=False)
+		self.assertEqual(r.read("FA;"), "FA014074000")
+		r._service()					# idle step handles the rest
+		self.assertEqual((r.state.get("mode_a"), r.state.get("split")), ("USB", True))
 
 	def test_watchdog(self):
 		# Without keep-alives from the UI, PTT is released after 1.5 s.
@@ -227,14 +305,24 @@ class PttSafetyTests(unittest.TestCase):
 		r.ptt_watchdog = True
 		r._ptt_alive = time.monotonic() - 2.0
 		r._service()
-		self.assertEqual((r.link.sent[0], r.ptt_cuts), ("TX0;", 1))
+		self.assertEqual(r.ptt_cuts, 1)
+		r._service()
+		self.assertIn("TX0;", r.link.sent)
+
+	def test_watchdog_unowned_cat_tx(self):
+		# CAT TX reported by the radio that the keyboard does not hold is released too.
+		r = self.radio(keyed=False)
+		r.ptt_watchdog = True
+		r.state.values["tx_set"] = 1
+		r._service()
+		self.assertEqual(r.ptt_cuts, 1)
 
 	def test_timeout(self):
 		# The PTT timeout cuts too.
 		r = self.radio()
 		r.state.ptt_deadline = time.monotonic() - 0.1
 		r._service()
-		self.assertEqual((r.link.sent[0], r.ptt_cuts), ("TX0;", 1))
+		self.assertEqual(r.ptt_cuts, 1)
 
 
 @unittest.skipIf(os.name != "posix", "the simulator needs a pty")

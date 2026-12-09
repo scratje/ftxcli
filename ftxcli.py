@@ -22,6 +22,11 @@ Change log:
 	            identical repeats folded; tx/rx counters removed from the header.
 	2026-12-09  PTT mode: x enters, hold SPACE to transmit, ESC leaves; PTT cut above SWR 3:1,
 	            keyboard watchdog; keyboard locked (except quit) while the radio's PTT is held.
+	2026-12-09  Fix: SWR cut only worked once. PTT protection now also follows the radio's own
+	            CAT TX report; a cut aborts the current transaction instead of sending TX0
+	            out of band, and repeats TX0 until the radio reports TX off.
+	2026-12-09  Fix: messages arriving in the same serial read after an awaited answer were
+	            dropped (e.g. a TX read-back after a '?'); they now wait in an inbox.
 """
 
 import argparse
@@ -863,7 +868,9 @@ class Radio:
 		self.ptt_cuts = 0		# counts PTT releases forced by SWR, timeout or watchdog
 		self.ptt_watchdog = False	# UI mode: release PTT when keep-alives stop
 		self._ptt_alive = 0.0
-		self._cut_pending = False
+		self._inbox: collections.deque[str] = collections.deque()	# received, not yet handled
+		self._cut_pending = False	# a PTT cut waits for its confirmed TX0
+		self._cutting = False		# the confirmed TX0 of a cut is being sent
 		self.polls = build_polls()
 		self.trace: collections.deque[TraceEntry] = collections.deque(maxlen=200)
 		self.messages: collections.deque = collections.deque(maxlen=20)	# (time, level, text)
@@ -885,6 +892,12 @@ class Radio:
 	def notify(self, level: str, text: str):
 		# Post a status message.  In: level "info", "warn" or "error", text.
 		self.messages.append((time.monotonic(), level, text))
+
+	def cat_ptt_active(self) -> bool:
+		# True while CAT PTT is ours by our bookkeeping, or the radio reports CAT TX on.
+		# The radio's report matters: a misattributed '?;' or a lost read-back must never
+		# switch the PTT protection off while the radio transmits.
+		return self.state.ptt_deadline is not None or self.state.get("tx_set") == 1
 
 	def ptt_keepalive(self):
 		# Called by the UI while it holds PTT; without it the watchdog releases PTT.
@@ -988,7 +1001,7 @@ class Radio:
 	def _check_swr(self, updates: dict):
 		# Cut CAT PTT at once when SWR exceeds SWR_ALARM or the radio reports hi-SWR.
 		# In: decoded updates of one message.
-		if self.state.ptt_deadline is None:
+		if self._cut_pending or self._cutting or not self.cat_ptt_active():
 			return
 		raw = updates.get("meter:SWR")
 		if raw is not None and interpolate(SWR_TABLE, raw) > SWR_ALARM:
@@ -997,10 +1010,10 @@ class Radio:
 			self._cut_ptt("radio reports high SWR")
 
 	def _cut_ptt(self, reason: str):
-		# Release CAT PTT immediately: send TX0 now (without waiting, possibly in the middle of
-		# a transaction) and a confirmed TX0 on the next loop step; drop queued TX1 requests.
+		# Release CAT PTT immediately: the transaction in progress is aborted (see _wait) and
+		# a confirmed TX0 is the next command sent; queued TX1 requests are dropped. TX0 is not
+		# written out of band, as a late '?;' to it could be attributed to another command.
 		# In: reason for the status line.
-		self.link.write("TX0;")
 		self.state.ptt_deadline = None
 		self._cut_pending = True
 		self.ptt_cuts += 1
@@ -1009,21 +1022,35 @@ class Radio:
 		self.notify("error", f"PTT CUT: {reason}")
 		self._log("TX0;", None, "error", f"PTT cut: {reason}")
 
+	def _receive(self, timeout: float) -> str | None:
+		# Next received message. One serial read can bring several messages; those not handled
+		# yet stay in the inbox for the next call, so none is lost.
+		# In: seconds to wait if the inbox is empty.  Out: message without ';', or None.
+		if not self._inbox:
+			self._inbox.extend(self.link.read(timeout))
+		return self._inbox.popleft() if self._inbox else None
+
 	def _wait(self, expected: str | None, timeout: float) -> tuple[str, str | None]:
 		# Read until the expected answer, a '?' or the timeout; other messages are decoded too.
 		# In: answer prefix (None: just watch for '?'), seconds.
-		# Out: ("answer", msg) | ("refused", None) | ("timeout", None).
+		# Out: ("answer", msg) | ("refused", None) | ("timeout", None), or ("aborted", None)
+		# when a PTT cut is pending (its TX0 must go out at once; a late answer is then
+		# handled as an unsolicited message).
 		deadline = time.monotonic() + timeout
 		while True:
+			if self._cut_pending:
+				return "aborted", None
 			left = deadline - time.monotonic()
 			if left <= 0:
 				return "timeout", None
-			for msg in self.link.read(min(left, 0.05)):
-				kind = self._handle(msg, expected)
-				if kind == "refused":
-					return "refused", None
-				if kind == "answer":
-					return "answer", msg
+			msg = self._receive(min(left, 0.05))
+			if msg is None:
+				continue
+			kind = self._handle(msg, expected)
+			if kind == "refused":
+				return "refused", None
+			if kind == "answer":
+				return "answer", msg
 
 	def _log_read(self, cmd: str, result: str, msg: str | None, confirm: bool = False):
 		# Trace a read transaction.  In: command, result of _wait(), answer, True for the
@@ -1032,7 +1059,7 @@ class Radio:
 			self._log(cmd, msg + ";", "read", describe(msg), confirm)
 		elif result == "refused":
 			self._log(cmd, "?;", "refused", f"refused: {COMMAND_NAMES.get(cmd[:2].upper(), '?')}")
-		else:
+		elif result == "timeout":
 			self._log(cmd, None, "timeout", "no answer")
 
 	def _answered(self):
@@ -1057,6 +1084,8 @@ class Radio:
 		self._write(cmd)
 		result, msg = self._wait(cmd[:-1], timeout or self.READ_TIMEOUT)
 		self._log_read(cmd, result, msg)
+		if result == "aborted":
+			return None
 		if result == "timeout":
 			self._timed_out(cmd)
 			return None
@@ -1081,6 +1110,10 @@ class Radio:
 			if result == "refused":
 				refused = True
 				result, msg = self._wait(req.sync[:-1], self.READ_TIMEOUT)
+			if result == "aborted":		# PTT cut: outcome unknown, the cut goes first
+				self._log(req.cmd, None, "timeout", f"{describe(req.cmd)} – interrupted by PTT cut")
+				req.ok = None
+				return None
 			self._log_set(req, refused, result == "timeout" and not refused)
 			self._log_read(req.sync, result, msg, confirm=True)
 			if result == "timeout" and not refused:
@@ -1090,7 +1123,7 @@ class Radio:
 				self._answered()
 				req.ok = not refused
 		else:
-			result, _ = self._wait(None, self.SET_WINDOW)
+			result, _ = self._wait(None, self.SET_WINDOW)	# "aborted" counts as accepted
 			refused = result == "refused"
 			req.ok = not refused
 			self._log_set(req, refused, False)
@@ -1117,17 +1150,19 @@ class Radio:
 		self._write(sync)
 		deadline = time.monotonic() + self.READ_TIMEOUT * 2
 		while time.monotonic() < deadline:
-			for msg in self.link.read(0.05):
-				if msg.upper().startswith(sync[:2]) and msg != "?":
-					self._handle(msg, sync[:-1])
-					self._answered()
-					req.ok = "?" not in req.replies
-					reply = " ".join(r + ";" for r in req.replies) or "(none)"
-					desc = "; ".join(describe(r) for r in req.replies if r != "?") or describe(req.cmd)
-					self._log(req.cmd, reply, "refused" if not req.ok else "raw", desc)
-					return req.ok
-				self._handle(msg, req.cmd[:2])
-				req.replies.append(msg)
+			msg = self._receive(0.05)
+			if msg is None:
+				continue
+			if msg.upper().startswith(sync[:2]) and msg != "?":
+				self._handle(msg, sync[:-1])
+				self._answered()
+				req.ok = "?" not in req.replies
+				reply = " ".join(r + ";" for r in req.replies) or "(none)"
+				desc = "; ".join(describe(r) for r in req.replies if r != "?") or describe(req.cmd)
+				self._log(req.cmd, reply, "refused" if not req.ok else "raw", desc)
+				return req.ok
+			self._handle(msg, req.cmd[:2])
+			req.replies.append(msg)
 		self._timed_out(req.cmd)
 		self._log(req.cmd, None, "timeout", "no answer")
 		req.ok = None
@@ -1144,6 +1179,7 @@ class Radio:
 	def connect(self) -> bool:
 		# Open the port and initialise the session.  Out: True if the radio answered.
 		self.link.open()
+		self._inbox.clear()
 		self.state.link = "up"
 		self.state.link_note = ""
 		self._timeouts = 0
@@ -1174,6 +1210,7 @@ class Radio:
 	def _lost(self, err: Exception):
 		# Handle a vanished port: close it and wait for reconnection.
 		self.link.close()
+		self._inbox.clear()
 		if self.state.link != "down":
 			self.notify("error", f"connection lost: {err}")
 		self.state.link = "down"
@@ -1185,7 +1222,8 @@ class Radio:
 		if not self.link.is_open:
 			return
 		try:
-			if self.state.get("tx_set") == 1 or self.state.ptt_deadline is not None:
+			if self.cat_ptt_active():
+				self._cut_pending = False
 				self.execute(req_ptt(False))
 			if self.use_ai and self._ai_before is False:
 				self.execute(req_simple("AI0;", "AI;", "auto information off"))
@@ -1224,14 +1262,19 @@ class Radio:
 		st = self.state
 		now = time.monotonic()
 		if self._cut_pending:
-			self._cut_pending = False
-			self.execute(req_ptt(False))
+			self._cut_pending, self._cutting = False, True
+			try:
+				self.execute(req_ptt(False))
+			finally:
+				self._cutting = False
+			if st.get("tx_set") == 1:		# the radio still reports CAT TX: again
+				self._cut_pending = True
 			return
 		if st.ptt_deadline is not None and now >= st.ptt_deadline:
 			self._cut_ptt(f"{self.ptt_timeout:.0f} s PTT timeout")
 			return
-		if st.ptt_deadline is not None and self.ptt_watchdog and now - self._ptt_alive > 1.5:
-			self._cut_ptt("keyboard stopped responding")
+		if self.ptt_watchdog and self.cat_ptt_active() and now - self._ptt_alive > 1.5:
+			self._cut_ptt("CAT PTT on without the keyboard holding it")
 			return
 		req = None
 		with self._qlock:
@@ -1244,8 +1287,8 @@ class Radio:
 			elif req.cmd.startswith("TX0"):
 				st.ptt_deadline = None
 			self.execute(req)
-			if req.cmd.startswith("TX1") and not req.ok:
-				st.ptt_deadline = None
+			if req.cmd.startswith("TX1") and req.ok is False and st.get("tx_set") != 1:
+				st.ptt_deadline = None	# refused, and the radio confirms it does not send
 			if req.done:
 				req.done.set()
 			return
@@ -1257,8 +1300,10 @@ class Radio:
 			if cmd == "AI;" and answer == "AI0" and self.use_ai:
 				self.execute(req_simple("AI1;", "AI;", "auto information on"))
 			return
-		for msg in self.link.read(0.02):
+		msg = self._receive(0.02)
+		while msg is not None:		# unsolicited (auto-information) messages
 			self._handle(msg, None)
+			msg = self._receive(0.0)
 
 	def _interval(self, poll: Poll) -> float:
 		# Effective poll interval: settings are read less often with auto-information or in TX.
