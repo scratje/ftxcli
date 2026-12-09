@@ -35,8 +35,8 @@ pass `--baud` and `--stopbits`. You can set the port once with `export FTXCLI_PO
 | ← → or [ ] | smaller / larger step |
 | f | type a frequency: `14.074`, `7074k`, `145.5m`, `14074000` |
 | PgUp PgDn | band up / down |
-| b | select a band: `20`, `2m`, `70cm`, `air` … |
-| m | select a mode: `USB`, `LSB`, `CW` (= CW-U), `CW-L`, `FM`, `DATA-U` … |
+| b | select a band: type it (`20`, `2m`, `70cm`, `air` …) or pick it with ← → |
+| m | select a mode: type it (`USB`, `CW` = CW-U, `data` = DATA-U …) or pick it with ← → |
 | Tab | make VFO A or B the operating side |
 | v / a / A | swap A↔B / copy A→B / copy B→A |
 | s | split on/off |
@@ -44,14 +44,16 @@ pass `--baud` and `--stopbits`. You can set the port once with `export FTXCLI_PO
 | t / T | tuner on/off / start a tune cycle (transmits) |
 | x | PTT mode: hold **space** to transmit, release to stop; **ESC** leaves PTT mode |
 | g / r / R | AGC / preamp-IPO / attenuator |
-| n / N / w | noise reduction level / noise blanker level / narrow |
+| n / N / w | noise reduction level / noise blanker level (type or pick with ← →) / narrow |
 | c | send a raw CAT command, e.g. `RM6;` |
 | d | show/hide the CAT trace |
 | h or ? | help |
 | q or Ctrl-C | quit |
 
 Outside PTT mode ESC does nothing on purpose: arrow keys send escape sequences that could
-otherwise be mistaken for it. In the input line, empty Enter or Ctrl-C cancels.
+otherwise be mistaken for it. In the input line, empty Enter or Ctrl-C cancels. Where a setting
+has fixed values, the input line opens with the current value selected and lists the others;
+← → step through them, typing replaces the selection, Enter applies.
 
 **PTT mode.** Terminals do not report key releases, so a held space bar is recognised by its
 auto-repeat: PTT drops about 0.2 s after the repeats stop. Before the first repeat arrives the

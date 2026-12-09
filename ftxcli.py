@@ -27,6 +27,7 @@ Change log:
 	            out of band, and repeats TX0 until the radio reports TX off.
 	2026-12-09  Fix: messages arriving in the same serial read after an awaited answer were
 	            dropped (e.g. a TX read-back after a '?'); they now wait in an inbox.
+	2026-12-09  Input line: band, mode and NR/NB level can be picked from presets with ←/→.
 """
 
 import argparse
@@ -91,6 +92,9 @@ MODES = {
 	"E": "PSK", "F": "DATA-FM-N", "H": "C4FM-DN", "I": "C4FM-VW",
 }
 MODE_CODES = {name: code for code, name in MODES.items()}
+# Order in which the modes are offered for selection with ←/→
+MODE_CHOICES = ["LSB", "USB", "CW-U", "CW-L", "AM", "AM-N", "FM", "FM-N", "DATA-L", "DATA-U",
+	"DATA-FM", "DATA-FM-N", "RTTY-L", "RTTY-U", "PSK", "C4FM-DN", "C4FM-VW"]
 # Convenience spellings for typed input (not from the manual, they map onto manual modes)
 MODE_ALIASES = {
 	"CW": "CW-U", "CWR": "CW-L", "RTTY": "RTTY-L", "RTTYR": "RTTY-U", "DATA": "DATA-U",
@@ -1343,8 +1347,8 @@ HELP_LINES = [
 	("← →  [ ]", "smaller / larger tuning step"),
 	("f", "enter frequency, e.g. 14.074, 7074k, 145.5m"),
 	("PgUp PgDn", "band up / down"),
-	("b", "select band directly, e.g. 20, 2m, 70cm"),
-	("m", "select mode (USB, LSB, CW, CW-L, FM, AM, DATA-U, ...)"),
+	("b", "select band: type it (20, 2m, 70cm) or pick with ← →"),
+	("m", "select mode: type it (usb, cw, data) or pick with ← →"),
 	("Tab", "make VFO A or B the active (operating) side"),
 	("v / a / A", "swap A↔B / copy A→B / copy B→A"),
 	("s", "split on / off"),
@@ -1352,7 +1356,7 @@ HELP_LINES = [
 	("t / T", "antenna tuner on-off / start a tune cycle (transmits)"),
 	("x", "PTT mode: hold SPACE to transmit, ESC leaves"),
 	("g / r / R", "AGC / preamp-IPO / attenuator"),
-	("n / N / w", "noise reduction level / noise blanker level / narrow"),
+	("n / N / w", "NR level / NB level (type or pick with ← →) / narrow"),
 	("c", "send a raw CAT command, e.g. FA; or VE0;"),
 	("d", "show / hide the CAT trace"),
 	("h ?", "this help (any key closes it)"),
@@ -1741,9 +1745,7 @@ class Screen:
 		c = self.c
 		hint = "h help  q quit"
 		if self.input is not None:
-			self.text(y, 0, [(f" {self.input['prompt']}: ", self.col["cyan"] | c.A_BOLD),
-				(self.input["text"], c.A_BOLD), ("_", c.A_BLINK),
-				("   Enter applies, empty Enter or Ctrl-C cancels", c.A_DIM)])
+			self.draw_input(y)
 			return
 		banner = None
 		if self.radio.state.radio_ptt:
@@ -1765,6 +1767,52 @@ class Screen:
 				"error": self.col["red"] | c.A_BOLD}[level]
 			self.put(y, x, text, attr, self.W - len(hint) - 2)
 		self.put(y, self.W - len(hint) - 1, hint, c.A_DIM)
+
+	def draw_input(self, y: int):
+		# Input line: prompt, text (reverse while preselected), and for preset inputs the
+		# presets around the selection, scrolled to fit, with ‹ › where more are hidden.
+		c, inp = self.c, self.input
+		text_attr = c.A_BOLD | (c.A_REVERSE if inp["fresh"] else 0)
+		x = self.text(y, 0, [(f" {inp['prompt']}: ", self.col["cyan"] | c.A_BOLD),
+			(inp["text"], text_attr), ("_" if not inp["fresh"] else " ", c.A_BLINK), ("  ", 0)])
+		choices = inp["choices"]
+		hint = "←→ choose · Enter applies · Ctrl-C cancels" if choices else \
+			"Enter applies · empty Enter or Ctrl-C cancels"
+		right = self.W - 1
+		if choices:
+			if right - x - len(hint) - 2 >= 20:
+				right -= len(hint) + 2
+				self.put(y, right + 2, hint, c.A_DIM)
+			self.draw_choices(y, x, right, choices, self.choice_index())
+		else:
+			self.put(y, x + 1, hint, c.A_DIM)
+
+	def draw_choices(self, y: int, x: int, right: int, choices: list[str], sel: int | None):
+		# Draw a window of presets between x and right, keeping the selection visible.
+		# In: row, column range, presets, selected index or None.
+		c = self.c
+		width = lambda i: len(choices[i]) + 1
+		lo = hi = sel if sel is not None else 0
+		used = width(lo)
+		avail = right - x - 4			# room for the ‹ › markers
+		while True:			# grow the window right, then left, while it fits
+			grown = False
+			if hi + 1 < len(choices) and used + width(hi + 1) <= avail:
+				hi += 1
+				used += width(hi)
+				grown = True
+			if lo > 0 and used + width(lo - 1) <= avail:
+				lo -= 1
+				used += width(lo)
+				grown = True
+			if not grown:
+				break
+		x = self.text(y, x, [("‹ " if lo > 0 else "  ", c.A_DIM)])
+		for i in range(lo, hi + 1):
+			attr = self.col["cyan"] | c.A_REVERSE | c.A_BOLD if i == sel else 0
+			x = self.text(y, x, [(choices[i], attr), (" ", 0)], right)
+		if hi < len(choices) - 1:
+			self.put(y, x, "›", c.A_DIM, right + 1)
 
 	def latest_message(self) -> tuple[str, str] | None:
 		# The newest status message younger than 5 s.  Out: (level, text) or None.
@@ -1798,9 +1846,29 @@ class Screen:
 		# Show a local status message.  In: level, text.
 		self.local_msg = (time.monotonic(), level, text)
 
-	def ask(self, prompt: str, submit: Callable[[str], None]):
-		# Open the input line.  In: prompt text, function called with the entered text.
-		self.input = {"prompt": prompt, "text": "", "submit": submit}
+	def ask(self, prompt: str, submit: Callable[[str], None], choices: list[str] | None = None,
+			current: str | None = None):
+		# Open the input line.  In: prompt text, function called with the entered text,
+		# optional presets to pick with ←/→, the current value (preselected if a preset).
+		# A preselected value is "fresh": the first typed character replaces it.
+		text = current if choices and current in choices else ""
+		self.input = {"prompt": prompt, "text": text, "submit": submit, "choices": choices or [],
+			"fresh": bool(text)}
+
+	def choice_index(self) -> int | None:
+		# Index of the preset matching the input text (case-insensitive).  Out: index or None.
+		inp = self.input
+		lowered = [ch.lower() for ch in inp["choices"]]
+		t = inp["text"].strip().lower()
+		return lowered.index(t) if t in lowered else None
+
+	def pick_choice(self, step: int):
+		# Select the previous/next preset (wrapping) into the input text.  In: -1 or +1.
+		inp = self.input
+		n = len(inp["choices"])
+		idx = self.choice_index()
+		idx = (0 if step > 0 else n - 1) if idx is None else (idx + step) % n
+		inp["text"], inp["fresh"] = inp["choices"][idx], True
 
 	def handle_key(self, key: int):
 		# Dispatch one key press.  In: curses key code.
@@ -1865,12 +1933,16 @@ class Screen:
 		elif key in (3, 7):
 			self.input = None
 			self.say("info", "cancelled")
+		elif key in (c.KEY_LEFT, c.KEY_RIGHT) and inp["choices"]:
+			self.pick_choice(-1 if key == c.KEY_LEFT else 1)
 		elif key in (c.KEY_BACKSPACE, 127, 8):
-			inp["text"] = inp["text"][:-1]
+			inp["text"] = "" if inp["fresh"] else inp["text"][:-1]
+			inp["fresh"] = False
 		elif key == 21:			# Ctrl-U clears the line
-			inp["text"] = ""
-		elif 32 <= key < 127 and len(inp["text"]) < 40:
-			inp["text"] += chr(key)
+			inp["text"], inp["fresh"] = "", False
+		elif 32 <= key < 127 and (len(inp["text"]) < 40 or inp["fresh"]):
+			inp["text"] = chr(key) if inp["fresh"] else inp["text"] + chr(key)
+			inp["fresh"] = False
 
 	KEYMAP = {
 		"KEY_UP": "tune_up", "+": "tune_up", "=": "tune_up",
@@ -1931,16 +2003,18 @@ class Screen:
 			lambda t: self.submit(req_freq(side, parse_freq(t))))
 
 	def do_band(self):
-		# Ask for a band.
-		side = self.radio.state.side
-		self.ask("band (160 80 60 40 30 20 17 15 12 10 6 4 air 2m 70cm)",
-			lambda t: self.submit(req_band(side, parse_band(t))))
+		# Ask for a band: type it (20, 2m, 70cm, ...) or pick one with ←/→.
+		st = self.radio.state
+		side = st.side
+		self.ask("band", lambda t: self.submit(req_band(side, parse_band(t))),
+			[name for name, _ in BAND_SELECT], band_name(st.get("freq_b" if side else "freq_a")))
 
 	def do_mode(self):
-		# Ask for a mode.
-		side = self.radio.state.side
-		self.ask("mode (LSB USB CW CW-L FM FM-N AM AM-N DATA-U DATA-L DATA-FM RTTY PSK C4FM)",
-			lambda t: self.submit(req_mode(side, parse_mode(t))))
+		# Ask for a mode: type it (usb, cw, data, ...) or pick one with ←/→.
+		st = self.radio.state
+		side = st.side
+		self.ask("mode", lambda t: self.submit(req_mode(side, parse_mode(t))),
+			MODE_CHOICES, st.get(f"mode_{'ab'[side]}"))
 
 	def do_vfo(self):
 		# Make the other VFO the operating side (VS).
@@ -2063,17 +2137,26 @@ class Screen:
 		on = not self.radio.state.get("att")
 		self.submit(req_simple(f"RA0{int(on)};", "RA0;", f"ATT {'on' if on else 'off'}"))
 
+	LEVEL_CHOICES = ["off"] + [str(n) for n in range(1, 11)]
+
+	def _level_text(self, key: str) -> str | None:
+		# Current NR/NB level as a preset text.  In: state key.  Out: "off", "1".."10" or None.
+		v = self.radio.state.get(key)
+		return None if v is None else "off" if v == 0 else str(v)
+
 	def do_nr(self):
-		# Ask for the DNR level (0 = off).
+		# Ask for the DNR level: off, 1-10.
 		side = self.radio.state.side
-		self.ask("noise reduction level 0 (off) – 10",
-			lambda t: self.submit(req_simple(f"RL{side}{self._int(t, 0, 10):02d};", f"RL{side};", "NR")))
+		self.ask("noise reduction level",
+			lambda t: self.submit(req_simple(f"RL{side}{self._int(t, 0, 10):02d};", f"RL{side};", "NR")),
+			self.LEVEL_CHOICES, self._level_text(f"nr_{'ab'[side]}"))
 
 	def do_nb(self):
-		# Ask for the noise blanker level (0 = off).
+		# Ask for the noise blanker level: off, 1-10.
 		side = self.radio.state.side
-		self.ask("noise blanker level 0 (off) – 10",
-			lambda t: self.submit(req_simple(f"NL{side}{self._int(t, 0, 10):03d};", f"NL{side};", "NB")))
+		self.ask("noise blanker level",
+			lambda t: self.submit(req_simple(f"NL{side}{self._int(t, 0, 10):03d};", f"NL{side};", "NB")),
+			self.LEVEL_CHOICES, self._level_text(f"nb_{'ab'[side]}"))
 
 	def do_narrow(self):
 		# Toggle narrow.
@@ -2112,8 +2195,9 @@ class Screen:
 	@staticmethod
 	def _int(text: str, lo: int | None = None, hi: int | None = None) -> int:
 		# Parse an integer with an optional range.  In: text, limits.  Out: int; ValueError otherwise.
+		t = text.strip().lower()
 		try:
-			v = int(text.strip().lower().removesuffix("w").strip())
+			v = 0 if t == "off" else int(t.removesuffix("w").strip())
 		except ValueError:
 			raise ValueError(f"not a number: {text!r}") from None
 		if lo is not None and not lo <= v <= hi:
