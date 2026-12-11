@@ -63,6 +63,18 @@ repeat delay.
 
 While the PTT on the radio itself is pressed, all keys are locked except `q` / Ctrl-C.
 
+**Mouse wheel.** Many terminals turn the wheel into ↑/↓ key presses in full-screen programs,
+which would tune the radio. ftxcli therefore turns on mouse reporting and handles the wheel
+itself, as set with `--wheel` (or `$FTXCLI_WHEEL`):
+
+| value | wheel |
+|---|---|
+| `off` (default) | ignored |
+| `tune` | one tuning step per notch (not in PTT mode or while the input line is open) |
+| `terminal` | left to the terminal, as in other programs |
+
+With mouse reporting on, most terminals still select text with Shift held while dragging.
+
 ## Command-line mode
 
 Commands run in order; the exit code is 1 if the radio refused anything.

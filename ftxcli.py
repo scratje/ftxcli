@@ -29,6 +29,7 @@ Change log:
 	            dropped (e.g. a TX read-back after a '?'); they now wait in an inbox.
 	2026-12-09  Input line: band, mode and NR/NB level can be picked from presets with ←/→.
 	2026-12-09  TX meters drop to zero right after TX ends; peak marker lingers 0.4 s only.
+	2026-12-11  Mouse wheel no longer tunes by accident: --wheel off|tune|terminal (default off).
 """
 
 import argparse
@@ -1408,9 +1409,10 @@ class Screen:
 
 	PTT_REPEAT_GAP = 0.2		# SPACE counts as released when auto-repeat pauses this long
 
-	def __init__(self, scr, radio: Radio, ptt_first_gap: float = 0.75):
+	def __init__(self, scr, radio: Radio, ptt_first_gap: float = 0.75, wheel: str = "off"):
 		# Set up colours and the input state.  In: curses window, radio controller, seconds
-		# to wait for the first auto-repeat of SPACE before treating it as released.
+		# to wait for the first auto-repeat of SPACE before treating it as released, mouse
+		# wheel handling ("off", "tune" or "terminal", see WHEEL_MODES).
 		import curses
 		self.c = curses
 		self.scr, self.radio = scr, radio
@@ -1441,6 +1443,18 @@ class Screen:
 		scr.keypad(True)
 		scr.timeout(100)
 		curses.raw()
+		self.wheel = wheel
+		self.wheel_up = getattr(curses, "BUTTON4_PRESSED", 0)
+		self.wheel_down = getattr(curses, "BUTTON5_PRESSED", 0)
+		if wheel != "terminal":
+			# Mouse reporting on: terminals then send wheel events instead of turning them
+			# into Up/Down keys (alternate scroll) that would tune the radio. Reporting only
+			# the wheel keeps clicks ignored; mouseinterval(0) avoids click-detection delays.
+			try:
+				curses.mousemask(self.wheel_up | self.wheel_down)
+				curses.mouseinterval(0)
+			except curses.error:
+				pass		# terminal without mouse support: nothing to switch off
 		self.col = {}
 		if curses.has_colors():
 			curses.start_color()
@@ -1902,6 +1916,9 @@ class Screen:
 			c.update_lines_cols()
 			self.scr.clear()		# repaint everything on the next refresh
 			return
+		if key == c.KEY_MOUSE:
+			self.mouse_event()
+			return
 		if self.radio.state.radio_ptt:	# the radio's PTT is held: only quitting works
 			if key in quit_keys:
 				self.quit = True
@@ -1997,6 +2014,23 @@ class Screen:
 		new = step_freq(self.active_freq(), step, direction)
 		st.values["freq_b" if st.side else "freq_a"] = new	# optimistic, confirmed by the read
 		self.submit(req_freq(st.side, new))
+
+	def mouse_event(self):
+		# Handle a mouse report: with --wheel tune a wheel notch tunes one step, all other
+		# reports (and everything in PTT mode, while the radio's PTT is held, while the
+		# input line or help is open) are dropped.
+		c = self.c
+		try:
+			_, _, _, _, bstate = c.getmouse()	# also consumes the event
+		except c.error:
+			return
+		if self.wheel != "tune" or self.ptt_mode or self.radio.state.radio_ptt \
+				or self.input is not None or self.show_help or self.radio.state.link != "up":
+			return
+		if bstate & self.wheel_up:
+			self.tune(+1)
+		elif self.wheel_down and bstate & self.wheel_down:
+			self.tune(-1)
 
 	def do_tune_up(self): self.tune(+1)		# Up/+ key: tune up
 	def do_tune_down(self): self.tune(-1)		# Down/- key: tune down
@@ -2243,9 +2277,12 @@ class Screen:
 				last_draw = 0.0			# show the effect of keys at once
 
 
-def run_ui(radio: Radio, ptt_first_gap: float = 0.75) -> int:
+WHEEL_MODES = ("off", "tune", "terminal")
+
+
+def run_ui(radio: Radio, ptt_first_gap: float = 0.75, wheel: str = "off") -> int:
 	# Start the I/O thread and the curses screen.  In: radio, SPACE release delay before the
-	# first auto-repeat.  Out: exit code.
+	# first auto-repeat, mouse wheel handling (WHEEL_MODES).  Out: exit code.
 	import curses
 	ensure_ai_poll(radio)
 	radio.ptt_watchdog = True
@@ -2255,7 +2292,7 @@ def run_ui(radio: Radio, ptt_first_gap: float = 0.75) -> int:
 	for var in ("LINES", "COLUMNS"):	# exported sizes would stop curses from following resizes
 		os.environ.pop(var, None)
 	try:
-		curses.wrapper(lambda scr: Screen(scr, radio, ptt_first_gap).loop())
+		curses.wrapper(lambda scr: Screen(scr, radio, ptt_first_gap, wheel).loop())
 	except KeyboardInterrupt:
 		pass
 	finally:
@@ -2501,6 +2538,9 @@ def main(argv: list[str] | None = None) -> int:
 	ap.add_argument("--ptt-hold", type=float, default=0.75, metavar="S",
 		help="PTT mode: SPACE counts as released if its first auto-repeat does not arrive "
 			"within S seconds; set it a little above your keyboard repeat delay (default 0.75)")
+	ap.add_argument("--wheel", choices=WHEEL_MODES, default=os.environ.get("FTXCLI_WHEEL", "off"),
+		help="mouse wheel: off = ignored, tune = tunes one step per notch, terminal = left to "
+			"the terminal, which may turn it into Up/Down keys (default off, or $FTXCLI_WHEEL)")
 	ap.add_argument("--list", action="store_true", help="list serial ports and exit")
 	ap.add_argument("--version", action="version", version=f"ftxcli {VERSION}")
 	ap.add_argument("commands", nargs=argparse.REMAINDER, help="commands, see below")
@@ -2515,12 +2555,14 @@ def main(argv: list[str] | None = None) -> int:
 		ap.error("--ptt-timeout must be 5–600 s")
 	if not 0.2 <= args.ptt_hold <= 2.0:
 		ap.error("--ptt-hold must be 0.2–2 s")
+	if args.wheel not in WHEEL_MODES:
+		ap.error(f"--wheel / $FTXCLI_WHEEL must be one of {', '.join(WHEEL_MODES)}")
 	radio = Radio(args.port, args.baud, args.stopbits, use_ai=not args.no_ai and not args.commands,
 		ptt_timeout=args.ptt_timeout)
 	if args.commands:
 		return run_cli(radio, args.commands)
 	locale.setlocale(locale.LC_ALL, "")
-	return run_ui(radio, args.ptt_hold)
+	return run_ui(radio, args.ptt_hold, args.wheel)
 
 
 if __name__ == "__main__":
