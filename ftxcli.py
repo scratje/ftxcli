@@ -89,45 +89,106 @@ COMMAND_NAMES = {
 
 # p.18 (MD): mode codes; "G" and "J" are unused
 MODES = {
-	"1": "LSB", "2": "USB", "3": "CW-U", "4": "FM", "5": "AM", "6": "RTTY-L", "7": "CW-L",
-	"8": "DATA-L", "9": "RTTY-U", "A": "DATA-FM", "B": "FM-N", "C": "DATA-U", "D": "AM-N",
-	"E": "PSK", "F": "DATA-FM-N", "H": "C4FM-DN", "I": "C4FM-VW",
+	"1": "LSB", 
+	"2": "USB", 
+	"3": "CW-U", 
+	"4": "FM", 
+	"5": "AM", 
+	"6": "RTTY-L", 
+	"7": "CW-L",
+	"8": "DATA-L", 
+	"9": "RTTY-U", 
+	"A": "DATA-FM", 
+	"B": "FM-N", 
+	"C": "DATA-U", 
+	"D": "AM-N",
+	"E": "PSK", 
+	"F": "DATA-FM-N", 
+	"H": "C4FM-DN", 
+	"I": "C4FM-VW",
 }
+
 MODE_CODES = {name: code for code, name in MODES.items()}
 # Order in which the modes are offered for selection with ←/→
-MODE_CHOICES = ["LSB", "USB", "CW-U", "CW-L", "AM", "AM-N", "FM", "FM-N", "DATA-L", "DATA-U",
-	"DATA-FM", "DATA-FM-N", "RTTY-L", "RTTY-U", "PSK", "C4FM-DN", "C4FM-VW"]
+MODE_CHOICES = [
+	"LSB", "USB", "CW-U", "CW-L", "AM", "AM-N", "FM", "FM-N", "DATA-L", "DATA-U",
+	"DATA-FM", "DATA-FM-N", "RTTY-L", "RTTY-U", "PSK", "C4FM-DN", "C4FM-VW"
+]
+
 # Convenience spellings for typed input (not from the manual, they map onto manual modes)
 MODE_ALIASES = {
-	"CW": "CW-U", "CWR": "CW-L", "RTTY": "RTTY-L", "RTTYR": "RTTY-U", "DATA": "DATA-U",
-	"DIG": "DATA-U", "DATAR": "DATA-L", "NFM": "FM-N", "C4FM": "C4FM-DN", "DN": "C4FM-DN",
-	"VW": "C4FM-VW", "AMN": "AM-N", "FMN": "FM-N",
+	"CW":    "CW-U", 
+	"CWR":   "CW-L", 
+	"RTTY":  "RTTY-L", 
+	"RTTYR": "RTTY-U", 
+	"DATA":  "DATA-U",
+	"DIG":   "DATA-U", 
+	"DATAR": "DATA-L", 
+	"NFM":   "FM-N", 
+	"C4FM":  "C4FM-DN", 
+	"DN":    "C4FM-DN",
+	"VW":    "C4FM-VW", 
+	"AMN":   "AM-N", 
+	"FMN":   "FM-N",
 }
 
 # p.7 (BS): band select codes, with the names typed and shown for them
 BAND_SELECT = [
-	("160m", 1.8), ("80m", 3.5), ("60m", 5.0), ("40m", 7.0), ("30m", 10.0), ("20m", 14.0),
-	("17m", 18.0), ("15m", 21.0), ("12m", 24.5), ("10m", 28.0), ("6m", 50.0),
-	("4m", 70.0), ("AIR", 118.0), ("2m", 144.0), ("70cm", 430.0),
+	("160m",   1.8), 
+	( "80m",   3.5), 
+	( "60m",   5.0), 
+	( "40m",   7.0), 
+	( "30m",  10.0), 
+	( "20m",  14.0),
+	( "17m",  18.0), 
+	( "15m",  21.0), 
+	( "12m",  24.5), 
+	( "10m",  28.0), 
+	(  "6m",  50.0),
+	(  "4m",  70.0), 
+	( "AIR", 118.0), 
+	(  "2m", 144.0), 
+	("70cm", 430.0),
 ]
 
 # Band names for display, derived from the frequency (amateur band edges, all regions)
 BAND_EDGES = [
-	(1_800_000, 2_000_000, "160m"), (3_500_000, 4_000_000, "80m"), (5_250_000, 5_450_000, "60m"),
-	(7_000_000, 7_300_000, "40m"), (10_100_000, 10_150_000, "30m"), (14_000_000, 14_350_000, "20m"),
-	(18_068_000, 18_168_000, "17m"), (21_000_000, 21_450_000, "15m"),
-	(24_890_000, 24_990_000, "12m"), (28_000_000, 29_700_000, "10m"), (50_000_000, 54_000_000, "6m"),
-	(69_900_000, 70_500_000, "4m"), (108_000_000, 137_000_000, "AIR"),
-	(144_000_000, 148_000_000, "2m"), (420_000_000, 450_000_000, "70cm"),
+	(  1_800_000,   2_000_000, "160m"), 
+	(  3_500_000,   4_000_000,  "80m"), 
+	(  5_250_000,   5_450_000,  "60m"),
+	(  7_000_000,   7_300_000,  "40m"), 
+	( 10_100_000,  10_150_000,  "30m"), 
+	( 14_000_000,  14_350_000,  "20m"),
+	( 18_068_000,  18_168_000,  "17m"), 
+	( 21_000_000,  21_450_000,  "15m"),
+	( 24_890_000,  24_990_000,  "12m"), 
+	( 28_000_000,  29_700_000,  "10m"), 
+	( 50_000_000,  54_000_000,   "6m"),
+	( 69_900_000,  70_500_000,   "4m"), 
+	(108_000_000, 137_000_000,  "AIR"),
+	(144_000_000, 148_000_000,   "2m"), 
+	(420_000_000, 450_000_000, "70cm"),
 ]
 
 # p.24 (SH), table 5: width in Hz for P3 = 01..23; index 0 is the mode's default width
-_WIDTH_SSB = [None, 300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250, 2400,
-	2450, 2500, 2600, 2700, 2800, 2900, 3000, 3200, 3500, 4000]
-_WIDTH_NARROW = [None, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1200, 1400,
-	1700, 2000, 2400, 3000, 3200, 3500, 4000]
-_WIDTH_FIXED = {"AM": 6000, "AM-N": 6000, "FM-N": 9000, "DATA-FM-N": 9000, "FM": 16000,
-	"DATA-FM": 16000}
+_WIDTH_SSB = [
+	None, 300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250, 2400,
+	2450, 2500, 2600, 2700, 2800, 2900, 3000, 3200, 3500, 4000
+]
+
+_WIDTH_NARROW = [
+	None, 50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1200, 1400,
+	1700, 2000, 2400, 3000, 3200, 3500, 4000
+]
+
+_WIDTH_FIXED = {
+	"AM":        6000, 
+	"AM-N":      6000, 
+	"FM-N":      9000, 
+	"DATA-FM-N": 9000, 
+	"FM":       16000,
+	"DATA-FM":  16000
+}
 
 # p.17 (GT): AGC answer values (P3) and the values that can be set (P2)
 AGC_STATES = ["OFF", "FAST", "MID", "SLOW", "AUTO-F", "AUTO-M", "AUTO-S"]
@@ -140,8 +201,7 @@ PREAMP_NAMES = {0: ["IPO", "AMP1", "AMP2"], 1: ["off", "on"], 2: ["off", "on"]}
 POWER_HEADS = {"1": ("field", 5, 10), "2": ("SPA-1", 5, 100)}
 
 # p.23 (RM): meter numbers
-RM_METERS = {"1": "S", "2": "S-SUB", "3": "COMP", "4": "ALC", "5": "PO", "6": "SWR", "7": "IDD",
-	"8": "VDD"}
+RM_METERS = {"1": "S", "2": "S-SUB", "3": "COMP", "4": "ALC", "5": "PO", "6": "SWR", "7": "IDD", "8": "VDD"}
 
 # ---------------------------------------------------------------------------------------------
 # Meter scaling. The manual only gives raw values 0-255. The conversions below are
@@ -150,8 +210,7 @@ RM_METERS = {"1": "S", "2": "S-SUB", "3": "COMP", "4": "ALC", "5": "PO", "6": "S
 
 SWR_WARN, SWR_ALARM = 2.0, 3.0
 # (raw, SWR) points; Yaesu-style SWR curve – UNVERIFIED for the FTX-1
-SWR_TABLE = [(0, 1.0), (26, 1.2), (52, 1.5), (89, 2.0), (126, 3.0), (173, 4.0), (236, 5.0),
-	(255, 9.9)]
+SWR_TABLE = [(0, 1.0), (26, 1.2), (52, 1.5), (89, 2.0), (126, 3.0), (173, 4.0), (236, 5.0), (255, 9.9)]
 S9_RAW = 130				# raw value assumed for S9 (S0 = 0, S9+60 dB = 255) – UNVERIFIED
 VDD_VOLTS_PER_COUNT = 13.8 / 210	# one sample: RM8 answered 210 on a 13.8 V supply – UNVERIFIED
 
